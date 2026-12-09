@@ -1,7 +1,7 @@
 # Network Connectivity Doctor
 
 **Your Databricks cluster can't reach something, or won't start at all — and the error
-message doesn't tell you why. This finds the actual cause in your Azure network.**
+message doesn't tell you why. This finds the actual cause in your Azure or AWS network.**
 
 Azure Databricks network failures are hard because the cause is almost never where the
 error points. A `PERMISSION_DENIED` on a storage read is usually not a permissions
@@ -79,6 +79,23 @@ It classifies your problem automatically, in any language, into one of three pat
 - **Path C — Cluster start / NHC.** A VNet-injected cluster can't bootstrap: `X_NHC_*`, "Network configuration failure", "Add nodes failed", `SERVICE_FAULT` / `X_UnexpectedLaunchFailure` launch errors.
 
 Root causes are buried across layers — VNets, NSGs, route tables, firewalls, Private Endpoints, DNS zones, NCC configurations. **This tool automates the whole sweep — and reasons about what to check next based on what it finds.**
+
+### On Databricks on AWS
+
+The same three paths, the same conversation and the same report, against AWS objects. The
+workspace's cloud is detected from its hostname, so there is nothing to choose.
+
+| Path | What it reads on AWS |
+|---|---|
+| **A — Connectivity** | Classic: the probes on your cluster, then the workspace VPC on the path — security group, network ACL (both directions), route table, peering / transit gateway, VPC endpoints, VPC DNS / Route 53 private zones / Resolver rules, the NAT egress path and any AWS Network Firewall. Serverless: the Databricks account's network policy and NCC private endpoint rules. |
+| **B — Storage / UC** | Network first: the bucket policy evaluated against the compute plane in use (why it can work on classic and fail on serverless), the S3 endpoint policy, the serverless network policy. Then identity: the storage credential's IAM role trust policy (Unity Catalog role, external id, self-assuming), its S3 permissions, the KMS key. Plus Unity Catalog's own read-only credential validation. |
+| **C — Cluster start** | The termination code, the workspace network configuration and Databricks' own validation of it, subnets, the required security-group and network-ACL rules, the egress path, S3 / STS / Kinesis endpoints, back-end PrivateLink, and a Network Firewall's allow-list. Capacity, quota and IAM launch failures are named as not-network. |
+
+Credentials, by secret-scope key name only: a **read-only AWS credential** (`aws-access-key-id`,
+`aws-secret-access-key`, optionally `aws-role-arn`) for the VPC, S3, IAM and KMS reads, and, for the
+account layer, a **Databricks service principal that is an account admin** (`databricks-client-id`,
+`databricks-client-secret`). The exact IAM policy — Describe / Get / List only — is in
+[`network-doctor/reference/PATH_AWS.md`](network-doctor/reference/PATH_AWS.md).
 
 ---
 
@@ -315,7 +332,7 @@ Network is checked **before** RBAC — if there is no network path, role assignm
 
 ## Requirements
 
-- **Azure Databricks workspace**, with **Genie Code** available (the sparkle icon in a
+- **Azure Databricks or Databricks on AWS workspace**, with **Genie Code** available (the sparkle icon in a
   notebook). If you do not have that icon, there is nothing for the skill to run in.
 - **Permission to create a Git folder** in your own workspace user folder, which is
   ordinary workspace-user access, not admin.
@@ -327,6 +344,8 @@ Network is checked **before** RBAC — if there is no network path, role assignm
 - **Foundation Model** endpoint for the conversational layer (defaults to Claude on Databricks; any [Foundation Model](https://docs.databricks.com/aws/en/machine-learning/foundation-models/) the workspace can reach works).
 - *(Optional)* **Databricks-backed secret scope** with a read-only Azure Service Principal. `Reader` at the subscription scope is best; `Reader` per resource group/resource works with reduced coverage.
 - *(Optional)* **Databricks Account ID** for serverless NCC checks.
+- *(AWS, optional)* a **read-only AWS credential** in a secret scope, and for the account layer a
+  Databricks service principal that is an account admin — see the AWS section above.
 
 ---
 
@@ -359,7 +378,12 @@ individual resource groups, with reduced coverage) — never `Owner`, `Contribut
 `User Access Administrator`. Standard Databricks workspace-user access. Databricks account
 admin only for the optional serverless NCC checks.
 
-**Data residency.** No data leaves your workspace and your Azure tenant. All Azure and
+**On AWS** the same holds: only Describe / Get / List calls to the AWS APIs (EC2, Route 53, Network
+Firewall, S3 bucket configuration, IAM, KMS key policies) and GETs to the Databricks account API.
+Nothing in AWS is created, modified or deleted, and no object data is read. The policy that grants
+exactly this is in `network-doctor/reference/PATH_AWS.md`.
+
+**Data residency.** No data leaves your workspace and your Azure tenant or AWS account. All Azure and
 Databricks API calls appear in your own audit logs.
 
 **Uninstall.** Remove the folder under Customizations → Skills, then delete the Git folder. See [Updating, and removing](#updating-and-removing).
@@ -375,6 +399,7 @@ Databricks API calls appear in your own audit logs.
 │   │   ├── PATH_A_connectivity.md
 │   │   ├── PATH_B_storage.md
 │   │   ├── PATH_C_cluster_start.md
+│   │   ├── PATH_AWS.md             # Databricks on AWS: credentials, questions, checks, limits
 │   │   └── DIAGNOSTIC_MACHINERY.md
 │   └── scripts/                    # the deterministic diagnostic engine
 │       ├── doctor.py               # run_network_doctor() — the single driver
@@ -388,7 +413,15 @@ Databricks API calls appear in your own audit logs.
 │       ├── storage_access_checks.py # storage firewall, NSP, credential chain
 │       ├── cluster_start_checks.py # NHC parsing + subnet/NSG/route ARM checks
 │       ├── topology.py             # the network graph the diagnosis runs against
-│       └── report_builder.py       # HTML dashboard generation
+│       ├── report_builder.py       # HTML dashboard generation
+│       ├── aws_doctor.py           # the AWS half of the driver (same entry point)
+│       ├── aws_api.py              # read-only AWS access, the read-access gate
+│       ├── aws_infra_checks.py     # security groups, NACLs, routes, endpoints, DNS, firewall
+│       ├── aws_connectivity.py     # Path A rules + serverless account layer on AWS
+│       ├── aws_cluster_start_checks.py  # Path C on AWS
+│       ├── aws_storage_access_checks.py # Path B on AWS (bucket policy, IAM role, KMS)
+│       └── aws_correlation.py      # AWS rule runner
+├── tests/                          # offline tests: AWS paths + an Azure regression snapshot
 ├── .assistant_instructions.md      # optional workspace-wide Genie Code preferences
 ├── README.md                       # this file — what it is, and how to install it
 ├── CHANGELOG.md                    # the version in every report's footer

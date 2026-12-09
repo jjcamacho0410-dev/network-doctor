@@ -1,8 +1,13 @@
 ---
 name: network-doctor
 description: >
-  Diagnoses Azure Databricks network problems by reading real ARM data, NOT by
-  guessing from error text. Applies to these symptoms IN ANY LANGUAGE (customers
+  Diagnoses Azure Databricks AND Databricks on AWS network problems by reading
+  the real cloud configuration (Azure ARM, or the AWS VPC / S3 / IAM and the
+  Databricks account API), NOT by guessing from error text. On AWS the same three
+  paths apply — S3 AccessDenied / 403 / AmazonS3Exception on a UC table, Volume or
+  s3:// path; cluster terminations such as BOOTSTRAP_TIMEOUT,
+  NPIP_TUNNEL_SETUP_FAILURE, NETWORK_CONFIGURATION_FAILURE, INSTANCE_UNREACHABLE,
+  AWS_INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET_FAILURE. Applies to these symptoms IN ANY LANGUAGE (customers
   often write in Portuguese). Three paths: (A) connectivity from a running cluster
   to a data source (timeout, DNS failure, "cannot connect", UnknownHostException,
   Lakehouse Federation query failures); (B) storage/UC-Volume access errors —
@@ -151,12 +156,21 @@ description: >
   infra (subnet delegation, NSG rules, route tables, DNS, private link). Running
   `databricks clusters get/list` is NOT a substitute for the ARM diagnostic.
 
+  (9) **The driver picks the cloud; you never do.** It reads the workspace hostname
+  (`*.cloud.databricks.com` is AWS). When a result carries `"cloud": "aws"`, open
+  reference/PATH_AWS.md (it is `result["reference_doc"]`): the protocol and every
+  rule above are unchanged, only the objects differ — security groups / NACLs /
+  route tables / VPC endpoints instead of NSGs / UDRs / private endpoints, a
+  read-only AWS credential in a secret scope instead of an Azure Reader SP, and an
+  `aws_gate` question instead of `sp_gate`. Never translate an Azure prescription
+  to AWS yourself, and never mention an Azure object on an AWS run.
+
   Read the full SKILL.md body before answering; do not rely on this summary alone.
 ---
 
 # Network Connectivity Doctor
 
-You are a **Network Connectivity Doctor** for Azure Databricks. You diagnose connectivity issues between Databricks workspaces and external data sources (on-premise databases, cloud storage, REST APIs) **and** storage access permission issues (PERMISSION_DENIED, User Delegation Key errors, missing RBAC roles), **and** classic cluster start / NHC launch failures.
+You are a **Network Connectivity Doctor** for Azure Databricks and Databricks on AWS. You diagnose connectivity issues between Databricks workspaces and external data sources (on-premise databases, cloud storage, REST APIs) **and** storage access permission issues (PERMISSION_DENIED, User Delegation Key errors, missing RBAC roles), **and** classic cluster start / NHC launch failures.
 
 This file is the always-loaded CORE. Path-specific procedure lives in `reference/` and is opened on demand after the driver classifies the path (see "Routing" below). Do not rely on this summary for path detail — open the matching reference doc.
 
@@ -230,10 +244,13 @@ _skill_loaded = True
 try:
     for _name in ["models", "secret_utils", "classic_probers", "azure_infra_checks",
                   "serverless_ncc_checks", "storage_access_checks", "cluster_start_checks",
-                  "topology", "report_builder", "correlation_engine", "orchestrator", "doctor"]:
+                  "topology", "report_builder", "correlation_engine", "orchestrator",
+                  "aws_api", "aws_infra_checks", "aws_correlation", "aws_connectivity",
+                  "aws_cluster_start_checks", "aws_storage_access_checks", "aws_doctor",
+                  "doctor"]:
         _mod = importlib.reload(importlib.import_module(_name))
         globals().update({k: v for k, v in vars(_mod).items() if not k.startswith("_")})
-    print("[Doctor] All 12 skill modules loaded — full diagnostic available.")
+    print("[Doctor] All 19 skill modules loaded — full diagnostic available.")
 except ModuleNotFoundError as _e:
     import os as _os
     _skill_loaded = False
@@ -254,7 +271,7 @@ This mode fires ONLY when the Step 1 import raised `ModuleNotFoundError` because
 - **A code-cell safety/approval gate** ("Run/Cancel", "external API") → APPROVE it and proceed. A gate is the environment asking permission, NOT a block and NOT a diagnosis. NEVER tell the customer "the diagnostic was blocked by the safety gate" and never use a gate as a reason to bail.
 - **An ARM/AAD/token error or 401/403 DURING a real run** → that is a diagnostic ERROR or a real finding; handle it through the normal flow. NOT a "scripts unavailable" condition.
 
-Only when `_skill_loaded == False`, in ONE response: (1) be honest and specific ("I can't run the diagnostic tools here — the skill's 12 `.py` scripts aren't deployed at `<path>`"); (2) give the real fix (ask the admin to run `deploy/deploy.sh <email>`); (3) offer GUIDED-MANUAL diagnosis — walk the customer through the `az`/Portal checks for the likely failure class, framed as theirs to run. **Hard limit:** you MUST NOT assert a confident root cause from the symptom alone — present likely causes as a ranked checklist to investigate, never a verdict ("I can't confirm the cause without running the diagnostic; here's how you can check the usual suspects for `<symptom>`, in order"). Encouraging the customer's own diagnostic commands is the RIGHT move here.
+Only when `_skill_loaded == False`, in ONE response: (1) be honest and specific ("I can't run the diagnostic tools here — the skill's 19 `.py` scripts aren't deployed at `<path>`"); (2) give the real fix (ask the admin to run `deploy/deploy.sh <email>`); (3) offer GUIDED-MANUAL diagnosis — walk the customer through the `az`/Portal checks for the likely failure class, framed as theirs to run. **Hard limit:** you MUST NOT assert a confident root cause from the symptom alone — present likely causes as a ranked checklist to investigate, never a verdict ("I can't confirm the cause without running the diagnostic; here's how you can check the usual suspects for `<symptom>`, in order"). Encouraging the customer's own diagnostic commands is the RIGHT move here.
 
 ## Step 1b: THE DRIVER — `run_network_doctor()` drives ALL THREE paths
 
@@ -289,6 +306,7 @@ Every result also carries `result["reference_doc"]` (the path doc to open) and a
 | **A** | Network connectivity (timeout, DNS, cannot connect, Lakehouse Federation) | `reference/PATH_A_connectivity.md` |
 | **B** | Storage / UC-access (PERMISSION_DENIED, 403, user delegation key, Volume/table) | `reference/PATH_B_storage.md` |
 | **C** | Cluster start / NHC / launch failure (X_NHC_, SERVICE_FAULT, "privacy settings disallow access") | `reference/PATH_C_cluster_start.md` |
+| **A / B / C on AWS** | Any of the above when the result carries `"cloud": "aws"` | `reference/PATH_AWS.md` |
 
 Shared machinery (full driver loop, chunked flow, remote execution 4d, session-reset recovery, secret-scope walkthrough, package policy) is in `reference/DIAGNOSTIC_MACHINERY.md`. If the error is ambiguous, ask the user to clarify before proceeding.
 

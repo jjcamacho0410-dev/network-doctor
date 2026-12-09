@@ -7,6 +7,17 @@ Quote it if you need help with a result.
 
 ### Added
 
+- **Databricks on AWS.** The same three diagnoses — connectivity, storage / Unity Catalog access,
+  and a cluster that will not start — now run on AWS workspaces, through the same conversation and
+  the same report. The cloud is detected from the workspace hostname. On classic compute it reads
+  the workspace VPC (security groups, network ACLs, routes, NAT and transit gateways, peering, VPC
+  endpoints, Route 53, AWS Network Firewall); on serverless, the Databricks account's network policy
+  and NCC private endpoint rules; for storage errors, the bucket policy against the compute plane
+  in use, the storage credential's IAM role, and the KMS key. It needs a read-only AWS credential in
+  a secret scope (the exact Describe / Get / List policy is in `reference/PATH_AWS.md`), and checks
+  that credential can read everything before it diagnoses. Azure workspaces behave exactly as
+  before. Not yet field-verified on AWS: it is covered by offline tests.
+
 - **The tool checks it can read your Azure setup before it diagnoses.** On a deep run it
   confirms the service principal can read every resource the diagnosis uses. If something is
   missing it stops, with no diagnosis, and asks one question: which resources, what lives
