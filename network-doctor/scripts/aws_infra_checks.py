@@ -163,14 +163,33 @@ def _perm_label(perm):
     return f"{proto}/{f}" if f == t else f"{proto}/{f}-{t}"
 
 
-def nacl_verdict(entries, ip, port, egress=True, proto="tcp"):
-    """Does this network ACL allow the packet? First matching rule (lowest number) wins.
+def _subtract(intervals, lo, hi):
+    out = []
+    for a, b in intervals:
+        if hi < a or lo > b:
+            out.append((a, b))
+            continue
+        if a < lo:
+            out.append((a, lo - 1))
+        if hi < b:
+            out.append((hi + 1, b))
+    return out
 
-    Returns {"allowed": bool, "rule_number": int | None, "action": str}. NACLs are
-    stateless: the caller evaluates the return direction separately (inbound from the
-    destination to an ephemeral port).
+
+def nacl_verdict(entries, ip, port, egress=True, proto="tcp"):
+    """Does this network ACL allow the packet? Rules are evaluated lowest number first.
+
+    `port` is one port, or a (lo, hi) RANGE that must be allowed in full (the ephemeral
+    return range). For a range, every port is decided by the first rule that covers it:
+    any deny that covers a still-undecided port makes the range not allowed, even if a
+    later rule would allow the rest.
+
+    Returns {"allowed": bool, "rule_number": int | None, "action": str, "cidr": str}.
+    NACLs are stateless: the caller evaluates the return direction separately.
     """
     rows = [e for e in (entries or []) if bool(e.get("Egress")) == bool(egress)]
+    want = [(int(port[0]), int(port[1]))] if isinstance(port, tuple) else [(int(port), int(port))]
+    last_allow = None
     for e in sorted(rows, key=lambda x: int(x.get("RuleNumber", 32767))):
         if not _proto_matches(e.get("Protocol", "-1"), proto):
             continue
@@ -179,16 +198,20 @@ def nacl_verdict(entries, ip, port, egress=True, proto="tcp"):
             continue
         pr = e.get("PortRange") or {}
         if str(e.get("Protocol", "-1")) != "-1" and pr:
-            lo, hi = pr.get("From"), pr.get("To")
-            if isinstance(port, tuple):
-                # A RANGE must be allowed in full (the ephemeral return range).
-                if not (int(lo) <= port[0] and port[1] <= int(hi)):
-                    continue
-            elif not _port_in(lo, hi, port):
-                continue
-        return {"allowed": str(e.get("RuleAction", "")).lower() == "allow",
-                "rule_number": int(e.get("RuleNumber", 32767)),
-                "action": str(e.get("RuleAction", "")).lower(), "cidr": cidr}
+            lo, hi = int(pr.get("From", 0)), int(pr.get("To", 65535))
+        else:
+            lo, hi = 0, 65535
+        overlap = [(a, b) for a, b in want if not (hi < a or lo > b)]
+        if not overlap:
+            continue
+        action = str(e.get("RuleAction", "")).lower()
+        num = int(e.get("RuleNumber", 32767))
+        if action != "allow":
+            return {"allowed": False, "rule_number": num, "action": "deny", "cidr": cidr}
+        last_allow = {"allowed": True, "rule_number": num, "action": "allow", "cidr": cidr}
+        want = _subtract(want, lo, hi)
+        if not want:
+            return last_allow
     return {"allowed": False, "rule_number": None, "action": "deny", "cidr": ""}
 
 
@@ -223,24 +246,28 @@ def route_lookup(route_table, ip, prefix_lists=None):
     AWS's own word: the route exists but its target is gone, so matching traffic is
     dropped.
     """
-    best, best_len = None, -1
+    best, best_len, unresolved = None, -1, []
     for r in (route_table or {}).get("Routes") or []:
         cidrs = []
         if r.get("DestinationCidrBlock"):
             cidrs = [r["DestinationCidrBlock"]]
         elif r.get("DestinationPrefixListId"):
-            cidrs = (prefix_lists or {}).get(r["DestinationPrefixListId"]) or []
+            got = (prefix_lists or {}).get(r["DestinationPrefixListId"])
+            if got is None:
+                # Could not be resolved: a route we cannot rule in or out.
+                unresolved.append(r["DestinationPrefixListId"])
+            cidrs = got or []
         for c in cidrs:
             n = _net(c)
             if n is not None and _in_cidr(ip, c) and n.prefixlen > best_len:
                 best, best_len = dict(r, _prefix=c), n.prefixlen
     if best is None:
         return {"found": False, "prefix": "", "kind": "none", "target": "", "state": "",
-                "blackhole": False}
+                "blackhole": False, "unresolved": unresolved}
     kind, target = _route_target(best)
     state = str(best.get("State", "active")).lower()
     return {"found": True, "prefix": best["_prefix"], "kind": kind, "target": target,
-            "state": state, "blackhole": state == "blackhole"}
+            "state": state, "blackhole": state == "blackhole", "unresolved": unresolved}
 
 
 def default_route(route_table):
@@ -390,6 +417,12 @@ def aws_unread_row(check_name, target, result, what):
                   "aws_error": (result or {}).get("error", "")})
 
 
+def _unread_parent(check_name, target, why):
+    return CheckResult(check_name=check_name, target=target, status=Status.SKIP,
+                       message=f"Not checked — {why}. This is NOT a finding about your configuration.",
+                       metadata={SKIP_KIND_META: SKIP_UNVERIFIED, "aws_unread": "parent"})
+
+
 def _na_row(check_name, target, message, **meta):
     return CheckResult(check_name=check_name, target=target, status=Status.SKIP, message=message,
                        metadata=dict(meta, **{SKIP_KIND_META: SKIP_NOT_APPLICABLE}))
@@ -503,12 +536,13 @@ class AwsInfraChecker:
     def prefix_list(self, pl_id):
         def _go():
             got = self.api.collect("ec2", "get_managed_prefix_list_entries", "Entries",
-                                   record=False, PrefixListId=pl_id)
+                                   PrefixListId=pl_id)
             return [e.get("Cidr") for e in got["data"]] if got["ok"] else None
         return self._read(("pl", pl_id), _go)
 
     def _prefix_lists_for(self, ids):
-        return {i: self.prefix_list(i) for i in ids if i and self.prefix_list(i) is not None}
+        """{id: [cidrs]} and {id: None} for a list that could not be read."""
+        return {i: self.prefix_list(i) for i in ids if i}
 
     def _subnet_map(self):
         got = self.subnets()
@@ -662,12 +696,22 @@ class AwsInfraChecker:
                                duration_ms=ms, metadata={"routes": []})
         bad = [r for r in results if not r["found"] or r["blackhole"]]
         pick = (bad or results)[0]
+        undecided = sorted({u for r in results for u in r.get("unresolved") or []})
         public = bool(_addr(target_ip) and not _addr(target_ip).is_private)
         meta = {"routes": results, "table": pick["table"], "subnet": pick["subnet"],
                 "prefix": pick["prefix"], "next_hop_kind": pick["kind"],
                 "next_hop": pick["target"], "blackhole": pick["blackhole"],
                 "found": pick["found"], "target_ip": target_ip, "target_is_public": public,
-                "subnets_known": known}
+                "subnets_known": known, "unresolved_prefix_lists": undecided}
+        if undecided and not pick["blackhole"]:
+            return CheckResult(
+                "Route Table", target, Status.WARN,
+                (f"Route table {pick['table']} has route(s) to prefix list(s) {', '.join(undecided)} "
+                 "whose addresses could not be read, so whether one of them carries "
+                 f"{target_ip} (instead of "
+                 + (f"{pick['prefix']} → {pick['kind'].replace('_', ' ')} {pick['target']}" if pick["found"]
+                    else "no route at all") + ") is undecided."),
+                duration_ms=ms, metadata=meta)
         if not pick["found"]:
             return CheckResult(
                 "Route Table", target, Status.FAIL if known else Status.WARN,
@@ -691,13 +735,17 @@ class AwsInfraChecker:
                     "with one that exists (the current NAT gateway, transit gateway or peering "
                     "connection), or delete the route if a broader one should apply."))
         if public and pick["kind"] == "internet_gateway":
+            pub = bool((self._subnet_map().get(pick["subnet"]) or {}).get("MapPublicIpOnLaunch"))
             return CheckResult(
-                "Route Table", target, Status.FAIL if known else Status.WARN,
+                "Route Table", target, Status.WARN if (pub or not known) else Status.FAIL,
                 (f"Subnet {pick['subnet']} sends {target_ip} straight to internet gateway "
-                 f"{pick['target']} ({pick['prefix']} in {pick['table']}). Databricks compute has "
-                 "no public IP address, so traffic sent directly to an internet gateway has no "
-                 "address to return to and is dropped. The workspace subnets must be private and "
-                 "route outbound through a NAT gateway."),
+                 f"{pick['target']} ({pick['prefix']} in {pick['table']}). With secure cluster "
+                 "connectivity — the configuration Databricks requires for a customer-managed VPC — "
+                 "the nodes have no public IP address, so traffic sent directly to an internet "
+                 "gateway cannot return and is dropped; the workspace subnets must be private and "
+                 "route outbound through a NAT gateway."
+                 + (" (This subnet does assign public IPs on launch, so confirm which applies.)"
+                    if pub else "")),
                 duration_ms=ms, metadata=meta,
                 recommendation=(
                     f"Point {pick['prefix']} in {pick['table']} at a NAT gateway that lives in a "
@@ -772,7 +820,7 @@ class AwsInfraChecker:
                 fw = self._firewall_for_endpoint(dr["target"])
                 hop["firewall"] = fw
                 ep_subnet = self._endpoint_subnet(dr["target"])
-                if fw and ep_subnet:
+                if fw.get("arn") and ep_subnet:
                     sid = ep_subnet
                     continue
                 return {"hops": hops, "end": "vpc_endpoint", "ok": None,
@@ -822,7 +870,7 @@ class AwsInfraChecker:
         """{"name", "arn", "policy_arn"} of the Network Firewall behind an endpoint, or {}."""
         got = self.firewalls()
         if not got["ok"]:
-            return {"unread": got["error"], "kind": got["kind"]} if vpce_id else {}
+            return {"unread": got["error"], "kind": got["kind"]}
         for d in got["data"]:
             fw = d.get("Firewall") or {}
             for state in ((d.get("FirewallStatus") or {}).get("SyncStates") or {}).values():
@@ -842,7 +890,8 @@ class AwsInfraChecker:
         broken = {s: t for s, t in traces.items() if t["ok"] is False}
         unknown = {s: t for s, t in traces.items() if t["ok"] is None}
         firewall = next((h.get("firewall") for t in traces.values() for h in t["hops"]
-                         if h.get("firewall") and h["firewall"].get("arn")), {})
+                         if h.get("firewall") and (h["firewall"].get("arn") or h["firewall"].get("unread"))),
+                        {})
         ends = sorted({t["end"] for t in traces.values()})
         meta = {"traces": traces, "ends": ends, "subnets_known": known, "firewall": firewall,
                 "nat_public_ips": sorted({ip for t in traces.values() for h in t["hops"]
@@ -878,7 +927,15 @@ class AwsInfraChecker:
     # -- network firewall on the egress path ------------------------------------
     def check_egress_firewall(self, subnet_egress_check, target_host):
         t0 = time.time()
-        fw = ((getattr(subnet_egress_check, "metadata", None) or {}).get("firewall")) or {}
+        parent = getattr(subnet_egress_check, "metadata", None) or {}
+        if parent.get(SKIP_KIND_META) == SKIP_UNVERIFIED or subnet_egress_check is None:
+            return _unread_parent("Egress Network Firewall", target_host,
+                                  "the subnet's egress route was not read, so whether a firewall is on "
+                                  "the path is unknown")
+        fw = parent.get("firewall") or {}
+        if fw.get("unread"):
+            return aws_unread_row("Egress Network Firewall", target_host,
+                                  {"kind": fw.get("kind"), "error": fw.get("unread")}, "the network firewalls")
         if not fw.get("arn"):
             return _na_row("Egress Network Firewall", target_host,
                            "No AWS Network Firewall is on the workspace subnets' egress path.")
@@ -927,6 +984,10 @@ class AwsInfraChecker:
     def check_transit(self, routes_check, target_ip):
         t0 = time.time()
         md = (getattr(routes_check, "metadata", None) or {})
+        if routes_check is None or md.get(SKIP_KIND_META) == SKIP_UNVERIFIED:
+            return _unread_parent("Peering / Transit Gateway", target_ip,
+                                  "the route to this destination was not read, so whether it crosses a "
+                                  "peering connection or a transit gateway is unknown")
         kind, hop = md.get("next_hop_kind"), md.get("next_hop")
         if kind == "peering":
             got = self.api.call("ec2", "describe_vpc_peering_connections",
@@ -1132,17 +1193,21 @@ class AwsInfraChecker:
                     sg = self.api.collect("ec2", "describe_security_groups", "SecurityGroups",
                                           GroupIds=gids)
                     if sg["ok"]:
-                        src_ip = ""
-                        if subnets and smap.get(subnets[0]):
-                            cidr = _net(smap[subnets[0]].get("CidrBlock"))
+                        closed = []
+                        for sid in subnets:
+                            cidr = _net((smap.get(sid) or {}).get("CidrBlock"))
                             src_ip = str(cidr.network_address + 4) if cidr is not None else ""
-                        v = sg_ingress_verdict(sg["data"], src_ip, port,
-                                               source_group_ids=self.security_group_ids)
-                        row["ingress_allowed"] = v["allowed"]
-                        if v["allowed"] is False:
+                            v = sg_ingress_verdict(sg["data"], src_ip, port,
+                                                   source_group_ids=self.security_group_ids)
+                            if v["allowed"] is False:
+                                closed.append(sid)
+                        row["ingress_closed_subnets"] = closed
+                        row["ingress_allowed"] = not closed
+                        if closed and known:
                             problems.append((
                                 f"the security group on interface endpoint {eid} ({', '.join(gids)}) "
-                                f"does not allow inbound TCP {port} from the workspace",
+                                f"does not allow inbound TCP {port} from workspace subnet(s) "
+                                f"{', '.join(closed)}",
                                 f"Add an inbound rule to {gids[0]}: TCP {port} from the workspace "
                                 f"security group ({(self.security_group_ids or ['<workspace sg>'])[0]})."))
             if _restrictive_endpoint_policy(ep.get("PolicyDocument")):
@@ -1265,14 +1330,21 @@ class AwsInfraChecker:
             name = str(z.get("Name", "")).lower().rstrip(".")
             if not name or not (h == name or h.endswith("." + name)):
                 continue
-            rec = self.api.call("route53", "list_resource_record_sets", record=False,
-                                HostedZoneId=z.get("HostedZoneId"), StartRecordName=h, MaxItems="5")
-            present = None
-            if rec["ok"]:
-                present = any(_record_covers(str(r.get("Name", "")), h)
-                              for r in (rec["data"] or {}).get("ResourceRecordSets") or [])
+            present = self._zone_has_record(z.get("HostedZoneId"), h, name)
             out.append({"id": z.get("HostedZoneId"), "name": name, "record": present})
         return out, ""
+
+    def _zone_has_record(self, zone_id, host, zone_name):
+        """True / False, or None when a read failed (then no 'missing record' finding)."""
+        for cand in _candidate_names(host, zone_name):
+            rec = self.api.call("route53", "list_resource_record_sets", record=False,
+                                HostedZoneId=zone_id, StartRecordName=cand, MaxItems="1")
+            if not rec["ok"]:
+                return None
+            for r in (rec["data"] or {}).get("ResourceRecordSets") or []:
+                if str(r.get("Name", "")).lower().rstrip(".").replace("\\052", "*") == cand:
+                    return True
+        return False
 
     def _forward_rules_for(self, host):
         h = str(host).lower().rstrip(".")
@@ -1296,6 +1368,16 @@ class AwsInfraChecker:
                 out.append({"id": r.get("Id"), "domain": dom,
                             "targets": [t.get("Ip") for t in r.get("TargetIps") or [] if t.get("Ip")]})
         return out, ""
+
+
+def _candidate_names(host, zone):
+    """`a.b.zone` -> [a.b.zone, *.b.zone, *.zone]: the names that could answer for host."""
+    labels = host.split(".")
+    zl = len(zone.split("."))
+    out = [host]
+    for i in range(1, len(labels) - zl + 1):
+        out.append("*." + ".".join(labels[i:]))
+    return out
 
 
 def _record_covers(record_name, host):

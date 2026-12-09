@@ -28,6 +28,25 @@ AWS_REFERENCE_DOC = "reference/PATH_AWS.md"
 _CLUSTER_ID_RE = _re.compile(r"\b([0-9]{4}-[0-9]{6}-[A-Za-z0-9_]{4,})\b")
 _UUID_RE = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", _re.I)
 _NO = ("none", "no", "n/a", "não", "nao", "skip", "nenhum", "nenhuma")
+_SCOPE_RE = _re.compile(r"^[A-Za-z0-9_.@-]{1,128}$")
+_SECRET_RES = (
+    _re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b"),            # AWS access key ids
+    _re.compile(r"(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])"),  # AWS secret access key shape
+    _re.compile(r"\bdapi[0-9a-f]{32}\b"),                                  # Databricks PAT
+    _re.compile(r"\bdose[0-9a-f]{32}\b"),                                  # Databricks OAuth secret
+    _re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),              # a JWT
+)
+
+
+def _looks_secret(value):
+    v = str(value or "")
+    return any(rx.search(v) for rx in _SECRET_RES)
+
+
+def _quote(value):
+    """A customer reply safe to repeat back: never a secret-shaped one, and short."""
+    v = str(value or "")
+    return "(not repeated)" if _looks_secret(v) else v[:40]
 _MAX_UNANSWERED = 2
 
 # ---------------------------------------------------------------------------
@@ -52,7 +71,7 @@ def cloud_from_host(host):
 # and several termination codes (NPIP_TUNNEL_SETUP_FAILURE) exist on both clouds.
 _AWS_TEXT_HINTS = ("amazonaws.com", "s3://", "s3a://", ".cloud.databricks.com", "aws_", "vpc-",
                    "sg-0", "subnet-0", "iam role", "instance profile", "amazons3exception",
-                   "bootstrap_timeout", "accounts.cloud.databricks.com", "route 53", "nat gateway")
+                   "accounts.cloud.databricks.com", "route 53", "nat gateway")
 _AZURE_TEXT_HINTS = ("azuredatabricks.net", "abfss://", ".windows.net", "vnet", " nsg", "x_nhc_",
                      "access connector", "azure", "adls", "/subscriptions/")
 
@@ -197,6 +216,10 @@ def _result(s, path, status, **extra):
 
 def _need(s, path, question, ids, interim=""):
     a = s["answers"]
+    if a.pop("_secret_pasted", None):
+        question = _SECRET_REFUSAL + question
+    elif a.pop("_scope_unparsed", None):
+        question = ("That is not a secret scope name (letters, digits, `-`, `_`, `.`, `@` only). " + question)
     a["_aws_last_asked"] = ids[0]
     _save(s, path)
     call = f"run_network_doctor(answers={{...}}, session_path=r'{path}')"
@@ -270,6 +293,11 @@ def _normalize(s):
     from aws_api import is_aws_region
     from aws_storage_access_checks import parse_s3_reference
     a = s["answers"]
+    # A pasted credential is dropped before anything stores or repeats it.
+    for k in list(a):
+        if not k.startswith("_") and _looks_secret(a[k]):
+            a.pop(k)
+            a["_secret_pasted"] = k
     # Azure-trained relays use the Azure key names; accept them.
     for alias, key in (("sp_scope", "aws_scope"), ("sp_declined", "aws_declined"),
                        ("account_declined", "account_declined")):
@@ -297,6 +325,9 @@ def _normalize(s):
         elif _is_no(sc):
             a.pop("aws_scope")
             a["aws_declined"] = True
+        elif not _SCOPE_RE.match(sc):
+            a.pop("aws_scope")
+            a["_scope_unparsed"] = True
         else:
             a.pop("aws_declined", None)
             if s["path"] in ("A", "B") and a.get("analysis_depth") == "simple" and \
@@ -312,7 +343,7 @@ def _normalize(s):
             a["account_declined"] = True
         elif not _UUID_RE.match(acc):
             a.pop("account_id")
-            a["_account_unparsed"] = acc[:80]
+            a["_account_unparsed"] = _quote(acc)
     acs = str(a.get("account_scope") or "").strip()
     if acs and doctor._is_scope_setup_request(acs):
         a.pop("account_scope")
@@ -320,6 +351,9 @@ def _normalize(s):
     elif acs and _is_no(acs):
         a.pop("account_scope")
         a["account_declined"] = True
+    elif acs and not _SCOPE_RE.match(acs):
+        a.pop("account_scope")
+        a["_scope_unparsed"] = True
     ct = str(a.get("compute_type") or "").strip().lower()
     if ct:
         if ct in ("serverless", "classic"):
@@ -338,7 +372,7 @@ def _normalize(s):
                 a["cluster_id"] = m.group(1)
             else:
                 a.pop("cluster_id")
-                a["_cluster_unparsed"] = cid[:80]
+                a["_cluster_unparsed"] = _quote(cid)
     vpc = str(a.get("vpc_id") or "").strip()
     if vpc:
         if _is_no(vpc):
@@ -350,14 +384,14 @@ def _normalize(s):
                 a["vpc_id"] = m.group(0)
             else:
                 a.pop("vpc_id")
-                a["_vpc_unparsed"] = vpc[:80]
+                a["_vpc_unparsed"] = _quote(vpc)
     sg = str(a.get("security_group_id") or "")
     if sg:
         a["security_group_id"] = ",".join(_re.findall(r"\bsg-[0-9a-f]{8,17}\b", sg))
     reg = str(a.get("aws_region") or "").strip().lower()
     if reg and not is_aws_region(reg):
         a.pop("aws_region")
-        a["_region_unparsed"] = reg[:40]
+        a["_region_unparsed"] = _quote(reg)
     host = str(a.get("target_host") or "").strip()
     if host:
         if host.lower() == "classic":
@@ -448,7 +482,7 @@ _SETUP_AWS = (
     "When the scope exists, reply with just its NAME, or `none` to carry on without reading AWS.")
 
 _SETUP_ACCOUNT = (
-    "Here is how to create it. In the Account Console (accounts.cloud.databricks.com) > User management > "
+    "Here is how to create it. In your Databricks Account Console > User management > "
     "Service principals: create one (or pick one), give it the **Account admin** role, and generate an "
     "OAuth secret for it. Then, in YOUR OWN terminal:\n"
     "```\n"
@@ -477,6 +511,13 @@ def _account_q(s):
             "`databricks-client-id` / `databricks-client-secret` of a Databricks service principal that is an "
             "**account admin** — this is a Databricks grant, not an AWS one. If it is the same scope as the "
             "AWS credential, give just the account id. Answer `create` as the scope for the steps." + fallback)
+
+
+_SECRET_REFUSAL = (
+    "That looked like a credential value, so I did not use it, store it or repeat it. Treat it as "
+    "compromised and rotate it now (AWS: IAM > Users > Security credentials > deactivate the access key; "
+    "Databricks: revoke the token or OAuth secret). Store the replacement in a Databricks secret scope "
+    "and send me only the scope NAME. ")
 
 
 def _questions(s):
@@ -526,7 +567,7 @@ def _questions(s):
     need_vpc = have_aws and (
         (p == "A" and classic and str(a.get("cluster_id")) == "none")
         or (p == "B" and classic and not a.get("cluster_id"))
-        or (p == "C" and a.get("account_declined")))
+        or (p == "C" and (a.get("account_declined") or a.get("_account_no_network"))))
     if need_vpc and not a.get("vpc_id") and not a.get("vpc_declined"):
         ask = ("Which VPC is the workspace in? Give the VPC id (`vpc-...`)"
                + (", and the workspace security group id (`sg-...`) if you know it" if p != "B" else "")
@@ -610,9 +651,20 @@ def _aws_api(s):
     return api, ""
 
 
+def account_host_for(workspace_host):
+    """The account console host that serves this workspace's cloud."""
+    h = str(workspace_host or "").lower().split("//")[-1].split("/")[0]
+    if h.endswith(".cloud.databricks.us"):
+        return "https://accounts.cloud.databricks.us"
+    if h.endswith(".cloud.databricks.mil"):
+        return "https://accounts.cloud.databricks.mil"
+    return "https://accounts.cloud.databricks.com"
+
+
 def _account_token(s):
     """(account dict for the checks, error)."""
-    from aws_api import AWS_ACCOUNT_HOST, get_aws_account_token, load_account_sp_from_secrets
+    from aws_api import get_aws_account_token, load_account_sp_from_secrets
+    AWS_ACCOUNT_HOST = account_host_for(_workspace().get("workspace_url", ""))
     a = s["answers"]
     scope = a.get("account_scope") or a.get("aws_scope")
     if not (a.get("account_id") and scope):
@@ -621,7 +673,8 @@ def _account_token(s):
         sp = load_account_sp_from_secrets(_dbutils(), {"scope": scope})
     except Exception as e:
         return None, str(e)
-    tok = get_aws_account_token(a["account_id"], sp["client_id"], sp["client_secret"])
+    tok = get_aws_account_token(a["account_id"], sp["client_id"], sp["client_secret"],
+                                account_host=AWS_ACCOUNT_HOST)
     if tok.error:
         return None, f"the account-API token could not be minted ({tok.error})"
     return {"account_host": AWS_ACCOUNT_HOST, "account_id": a["account_id"],
@@ -630,7 +683,11 @@ def _account_token(s):
 
 def _egress_blocked(s, path, api, reason):
     from aws_api import aws_api_hosts
-    s["answers"]["_aws_egress_offered"] = True
+    a = s["answers"]
+    a["_aws_egress_asks"] = int(a.get("_aws_egress_asks") or 0) + 1
+    if a["_aws_egress_asks"] > _MAX_UNANSWERED:
+        a["_aws_unreachable"] = reason
+        return None
     hosts = ", ".join(f"`{h}`" for h in aws_api_hosts(api.region))
     return _need(s, path, (
         f"I can't reach the AWS API from the compute I'm running on ({reason}), so I have NOT read your AWS "
@@ -674,13 +731,17 @@ def _check_access(s, path, api, vpc_id="", dns=False, firewall=False, bucket="",
     """None when the run may proceed; otherwise a result to return."""
     from aws_api import aws_read_gate, probe_aws_reachability
     a = s["answers"]
+    if a.get("_aws_unreachable"):
+        return None
     reach = probe_aws_reachability(api.region)
     if not reach["reachable"]:
         if a.get("egress_enabled") and _is_no(a.get("egress_enabled")):
             a["_aws_unreachable"] = reach["reason"]
             return None
         a.pop("egress_enabled", None)
-        return _egress_blocked(s, path, api, reach["reason"])
+        stop = _egress_blocked(s, path, api, reach["reason"])
+        if stop is not None:
+            return stop
     gate = aws_read_gate(api, vpc_id=vpc_id, dns=dns, firewall=firewall, bucket=bucket, role_name=role_name)
     if gate["status"] == "ok":
         a.pop("_aws_gate", None)
@@ -694,7 +755,7 @@ def _check_access(s, path, api, vpc_id="", dns=False, firewall=False, bucket="",
                                 "ARN, if set). This is not a permissions finding; granting more access would "
                                 "not help."))
     if gate["status"] == "unreachable":
-        return _egress_blocked(s, path, api, gate["detail"])
+        return _egress_blocked(s, path, api, gate["detail"])  # None once bounded: run without AWS
     return _error(s, path, (f"AWS answered with an error while I checked the credential's access "
                             f"({gate['detail'][:160]}), so I have not diagnosed anything. Run me again in a "
                             "minute."))
@@ -915,6 +976,10 @@ def _stage_B(s, path):
                                         full_table=a.get("full_table", ""), bucket=a.get("bucket", ""),
                                         prefix=a.get("prefix", ""))
     if not target["bucket"]:
+        a["_table_asks"] = int(a.get("_table_asks") or 0) + 1
+        if a["_table_asks"] > _MAX_UNANSWERED:
+            return _error(s, path, f"I could not resolve a storage target ({target['error']}). Start again "
+                                   "with the failing table name or the s3:// path.")
         a["_table_unresolved"] = target["error"]
         a.pop("full_table", None)
         a.pop("bucket", None)
@@ -1001,8 +1066,8 @@ def _stage_C(s, path):
     else:
         net = _network(s, api)
         if net.get("error"):
-            if not a.get("vpc_id") and not a.get("vpc_declined") and not a.get("account_declined"):
-                a["account_declined"] = True
+            if not a.get("vpc_id") and not a.get("vpc_declined") and not a.get("_account_no_network"):
+                a["_account_no_network"] = True
                 q = _questions(s)
                 if q:
                     return _need(s, path, q[0][1], q[0][0])
@@ -1039,6 +1104,14 @@ def drive_aws(s, path, answers=None):
     if cid and cid != "none" and "_cluster_region" not in a:
         a["_cluster_region"] = _region_from_cluster(_cluster_record(cid))
     if s.get("stage") == "done":
+        import doctor
+        if doctor._build_changed(s):
+            print("[Doctor] STALE_SESSION — this stored result was produced by a DIFFERENT build of the "
+                  "diagnostic. I will not present superseded findings as current. Re-run: "
+                  "run_network_doctor(problem_text, fresh=True)")
+            return _result(s, path, "STALE_SESSION", previous_updated=s.get("updated", ""),
+                           previous_age=doctor._session_age(s), build_changed=True,
+                           fresh_call="run_network_doctor(problem_text, fresh=True)")
         print("[Doctor] This session is already DONE — presenting the SAME result again. For a re-verification "
               "after a fix, start fresh: run_network_doctor(problem_text, fresh=True).")
         return s.get("last_result") or _result(s, path, "DONE")

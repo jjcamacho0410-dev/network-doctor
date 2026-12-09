@@ -399,6 +399,10 @@ class AwsApi:
                 return dict(nxt, data=items)
             page = nxt["data"] or {}
             items.extend(page.get(key) or [])
+        if token_out and page.get(token_out):
+            # Stopped by the page guard: a partial list must not read as a complete one.
+            return {"ok": False, "data": items, "code": "TooManyPages", "kind": "error",
+                    "error": f"{operation} returned more than 50 pages; the list was not read in full"}
         return {"ok": True, "data": items, "error": "", "code": "", "kind": ""}
 
     def identity(self):

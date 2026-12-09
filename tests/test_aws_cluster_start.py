@@ -276,3 +276,22 @@ def test_databricks_only_report_names_no_aws_object_as_cause():
 def test_databricks_only_report_on_a_capacity_code_still_names_it():
     rep = acs.diagnose_aws_cluster_start_databricks_only("AWS_RESOURCE_QUOTA_EXCEEDED")
     assert rep.diagnoses[0].pattern_id == "aws_cs_not_network"
+
+
+def test_vpc_known_but_subnets_unknown_is_unverified_not_a_failure():
+    api = healthy_vpc()
+    rep = acs.diagnose_aws_cluster_start("NPIP_TUNNEL_SETUP_FAILURE", api,
+                                         {"vpc_id": VPC, "subnet_ids": [], "security_group_ids": [WS_SG]})
+    for k in ("aws_subnets", "aws_nacl_rules"):
+        assert rep.checks[k].status == Status.SKIP and rep.checks[k].metadata[SKIP_KIND_META] == SKIP_UNVERIFIED
+    assert "aws_cs_subnet_layout" not in [d.pattern_id for d in rep.diagnoses]
+
+
+def test_nacl_prescription_names_the_return_range_it_tested():
+    api = healthy_vpc()
+    acl = open_acl()
+    acl["Entries"] = [acl_entry(100, egress=True), acl_entry(100, "allow", False, "10.0.0.0/16"),
+                      acl_entry(32767, "deny", False)]
+    api.on("ec2", "describe_network_acls", {"NetworkAcls": [acl]})
+    r = acs.check_required_nacl_rules(checker(api))
+    assert r.status == Status.FAIL and "TCP 1024-65535 from 0.0.0.0/0" in r.recommendation

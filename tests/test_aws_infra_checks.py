@@ -406,3 +406,61 @@ def test_dns_resolving_public_while_private_dns_endpoint_exists():
     assert x is not None and x.status == Status.WARN
     dns.metadata["ips"] = ["10.0.1.50"]
     assert aic.cross_check_dns_vs_endpoint(dns, vpce) is None
+
+
+# ---- review findings ----------------------------------------------------------------
+
+def test_a_partial_deny_inside_the_return_range_is_not_hidden_by_a_later_allow():
+    entries = [acl_entry(90, "deny", False, proto="6", ports=(1024, 2000)), acl_entry(100, "allow", False)]
+    v = aic.nacl_verdict(entries, "8.8.8.8", (1024, 65535), egress=False)
+    assert v["allowed"] is False and v["rule_number"] == 90
+    split = [acl_entry(90, "allow", False, proto="6", ports=(1024, 30000)),
+             acl_entry(100, "allow", False, proto="6", ports=(30001, 65535))]
+    assert aic.nacl_verdict(split, "8.8.8.8", (1024, 65535), egress=False)["allowed"] is True
+
+
+def test_rows_that_depend_on_an_unread_route_are_unverified_not_absent():
+    api = healthy_vpc()
+    api.on("ec2", "describe_route_tables", {"__kind__": "error", "error": "RequestLimitExceeded"})
+    c = checker(api)
+    routes, egress = c.check_routes("10.9.1.1"), c.check_subnet_egress()
+    for r in (c.check_transit(routes, "10.9.1.1"), c.check_egress_firewall(egress, "pypi.org")):
+        assert r.status == Status.SKIP and r.metadata[SKIP_KIND_META] == SKIP_UNVERIFIED, r.message
+        assert "not use" not in r.message and "No AWS Network Firewall" not in r.message
+
+
+def test_an_unreadable_prefix_list_route_makes_the_route_undecided_and_is_ledgered():
+    aws_api.drain_aws_denials()
+    api = healthy_vpc()
+    api.on("ec2", "describe_route_tables", {"RouteTables": [route_table("rtb-ws", WS_SUBNETS, [
+        route("0.0.0.0/0", NatGatewayId="nat-1"),
+        {"DestinationPrefixListId": "pl-63a5400a", "GatewayId": "vpce-s3", "State": "active"}])]})
+    api.deny("ec2", "get_managed_prefix_list_entries")
+    r = checker(api).check_routes("52.216.1.1", "my-data.s3.us-east-1.amazonaws.com")
+    assert r.status == Status.WARN and r.metadata["unresolved_prefix_lists"] == ["pl-63a5400a"]
+    assert [d["action"] for d in aws_api.drain_aws_denials()] == ["ec2:GetManagedPrefixListEntries"]
+
+
+def test_a_wildcard_record_in_the_private_zone_is_found():
+    api = healthy_vpc()
+    api.on("route53", "list_hosted_zones_by_vpc", {"HostedZoneSummaries": [
+        {"HostedZoneId": "Z1", "Name": "corp.internal.", "Owner": {"OwningAccount": "1"}}], "MaxItems": "100"})
+    api.on("route53", "list_resource_record_sets", lambda p: {
+        "ResourceRecordSets": [{"Name": "\\052.corp.internal." if p["StartRecordName"] == "*.corp.internal"
+                                else "zzz.corp.internal.", "Type": "A"}],
+        "IsTruncated": False, "MaxItems": "1"})
+    r = checker(api).check_dns_config("sql01.corp.internal")
+    assert r.status == Status.PASS and r.metadata["private_zones"][0]["record"] is True
+
+
+def test_endpoint_ingress_is_checked_for_every_workspace_subnet():
+    api = healthy_vpc()
+    api.on("ec2", "describe_vpc_endpoints", {"VpcEndpoints": [
+        {"VpcEndpointId": "vpce-sts", "VpcEndpointType": "Interface", "State": "available",
+         "ServiceName": "com.amazonaws.us-east-1.sts", "PrivateDnsEnabled": True,
+         "Groups": [{"GroupId": "sg-ep"}], "SubnetIds": WS_SUBNETS}]})
+    api.on("ec2", "describe_security_groups", lambda p: {"SecurityGroups": [
+        sg("sg-ep", ingress=[perm("tcp", 443, cidrs=["10.0.2.0/24"])])] if p.get("GroupIds") == ["sg-ep"]
+        else [sg()]})
+    r = checker(api, groups=()).check_vpc_endpoints("sts.us-east-1.amazonaws.com")
+    assert r.status == Status.FAIL and "subnet-ws1" in r.message and "subnet-ws2" not in r.message

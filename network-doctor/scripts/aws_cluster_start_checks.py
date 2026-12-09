@@ -307,6 +307,15 @@ def check_workspace_subnets(checker):
         return aws_unread_row("Workspace Subnets", checker.vpc_id, got, "the VPC's subnets")
     smap = {s.get("SubnetId"): s for s in got["data"]}
     ids = list(checker.subnet_ids)
+    if not ids:
+        # Found by VPC id with no Databricks instance running: the workspace's subnets
+        # cannot be told apart from the VPC's others. Unknown, not "zero subnets".
+        return CheckResult(
+            "Workspace Subnets", checker.vpc_id, Status.SKIP,
+            ("Not checked — I could not tell which of the VPC's subnets the workspace uses (no "
+             "Databricks instance is running in it, and the workspace's network configuration was "
+             "not read). Give me the Databricks account id so I can read it, and re-run."),
+            metadata={SKIP_KIND_META: SKIP_UNVERIFIED, "vpc_subnets": sorted(smap)})
     missing = [s for s in ids if s not in smap]
     subs = [smap[s] for s in ids if s in smap]
     zones = sorted({s.get("AvailabilityZone") for s in subs})
@@ -511,6 +520,11 @@ def check_required_nacl_rules(checker, privatelink=False):
         inside = str(n.network_address + 10)
     ports = [443, 3306, 8443, 8444, 8445] + ([6666] if privatelink else [])
     blocked = []
+    if not checker.subnet_ids:
+        return CheckResult(
+            "Workspace Network ACLs", checker.vpc_id, Status.SKIP,
+            "Not checked — which subnets the workspace uses is unknown, so I cannot tell which "
+            "network ACLs apply.", metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
     for sid in checker.subnet_ids:
         acl = nacl_for_subnet(got["data"], sid)
         if not acl:
@@ -546,10 +560,12 @@ def check_required_nacl_rules(checker, privatelink=False):
          + (f", and {len(blocked) - 1} more required flow(s)" if len(blocked) > 1 else "")
          + ". Network ACLs are stateless and Databricks requires them not to deny this traffic."),
         duration_ms=ms, metadata=meta,
-        recommendation=(f"In network ACL {first[1]}, add allow rules with the LOWEST rule numbers: "
-                        "outbound all traffic to the VPC CIDR and TCP 443, 3306, 8443-8445"
-                        + (", 6666" if privatelink else "") + " to 0.0.0.0/0; inbound all traffic "
-                        "from 0.0.0.0/0 (Databricks documents allow-all inbound on these subnets)."))
+        recommendation=(f"In network ACL {first[1]}, allow — with rule numbers LOWER than any deny that "
+                        "covers them — exactly the flows listed as denied above: outbound all traffic "
+                        "to the VPC CIDR and TCP 443, 3306, 8443-8445" + (", 6666" if privatelink else "")
+                        + " to 0.0.0.0/0, and inbound all traffic from the VPC CIDR plus TCP 1024-65535 "
+                        "from 0.0.0.0/0 for the replies. (Databricks' customer-managed VPC guide asks "
+                        "that these ACLs not deny any of this traffic.)"))
 
 
 def check_cluster_egress(checker, backend_pl_ok=False):
@@ -714,7 +730,15 @@ def databricks_egress_hosts(region, workspace_host=""):
 def check_egress_firewall_for_bootstrap(checker, egress_check, workspace_host="",
                                         endpoint_check=None, backend_pl_ok=False):
     t0 = time.time()
-    fw = ((getattr(egress_check, "metadata", None) or {}).get("firewall")) or {}
+    parent = getattr(egress_check, "metadata", None) or {}
+    if egress_check is None or parent.get(SKIP_KIND_META) == SKIP_UNVERIFIED:
+        return CheckResult("Egress Network Firewall", checker.vpc_id, Status.SKIP,
+                           "Not checked — the subnets' egress route was not read, so whether a firewall "
+                           "is on the path is unknown.", metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
+    fw = parent.get("firewall") or {}
+    if fw.get("unread"):
+        return aws_unread_row("Egress Network Firewall", checker.vpc_id,
+                              {"kind": fw.get("kind"), "error": fw.get("unread")}, "the network firewalls")
     if not fw.get("arn"):
         return _skip_na("Egress Network Firewall", checker.vpc_id,
                         "No AWS Network Firewall is on the workspace subnets' egress path.")

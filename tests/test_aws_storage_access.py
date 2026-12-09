@@ -43,10 +43,61 @@ def test_storage_problem_classifier(text, expected):
 
 # ---- the evaluator ------------------------------------------------------------------
 
-def test_negated_operator_holds_when_the_key_is_absent_and_ifexists_skips():
-    assert asa.evaluate_condition({"StringNotEquals": {"aws:SourceVpce": "vpce-1"}}, {}) is True
-    assert asa.evaluate_condition({"StringEquals": {"aws:SourceVpce": "vpce-1"}}, {}) is False
-    assert asa.evaluate_condition({"StringEqualsIfExists": {"aws:SourceVpce": "vpce-1"}}, {}) is True
+def test_absent_key_rules_follow_aws_and_unknown_keys_are_undecided():
+    A = asa.ABSENT
+    ctx = {"aws:SourceVpce": A}
+    assert asa.evaluate_condition({"StringNotEquals": {"aws:SourceVpce": "vpce-1"}}, ctx) is True
+    assert asa.evaluate_condition({"StringEquals": {"aws:SourceVpce": "vpce-1"}}, ctx) is False
+    assert asa.evaluate_condition({"StringEqualsIfExists": {"aws:SourceVpce": "vpce-1"}}, ctx) is True
+    assert asa.evaluate_condition({"ForAllValues:StringLike": {"aws:SourceVpce": "x"}}, ctx) is True
+    assert asa.evaluate_condition({"ForAnyValue:StringNotLike": {"aws:SourceVpce": "x"}}, ctx) is False
+    assert asa.evaluate_condition({"Null": {"aws:SourceVpce": "true"}}, ctx) is True
+    # Not in the context at all: this run does not know -> undecided, never a guess.
+    assert asa.evaluate_condition({"StringNotEquals": {"aws:SourceVpce": "vpce-1"}}, {}) is None
+    assert asa.evaluate_condition({"StringLike": {"s3:prefix": "sales/*"}}, {}) is None
+
+
+def test_identity_policy_condition_on_an_unknown_key_is_not_a_denial():
+    allow = {"Statement": [{"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::b",
+                            "Condition": {"StringLike": {"s3:prefix": ["sales/*"]}}}]}
+    assert asa.identity_policy_allows([allow], "s3:ListBucket", "arn:aws:s3:::b") is None
+    tls = {"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*",
+                          "Condition": {"Bool": {"aws:SecureTransport": "true"}}}]}
+    assert asa.identity_policy_allows([tls], "s3:GetObject", "arn:aws:s3:::b/x") is True
+
+
+def test_an_undecided_deny_makes_the_answer_undecided():
+    docs = [{"Statement": [
+        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"},
+        {"Effect": "Deny", "Action": "s3:GetObject", "Resource": "*",
+         "Condition": {"StringNotEquals": {"aws:userid": "x"}}}]}]
+    assert asa.identity_policy_allows(docs, "s3:GetObject", "arn:aws:s3:::b/k") is None
+
+
+def test_read_failure_prescribes_only_the_missing_read_actions():
+    other = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"], "Resource": "arn:aws:s3:::my-data"}]}
+    r = asa.check_iam_role_permissions(iam_api({}, inline=other), ROLE, "my-data", read_only=True)
+    assert r.status == Status.FAIL
+    assert "s3:GetObject" in r.recommendation
+    assert "PutObject" not in r.recommendation and "DeleteObject" not in r.recommendation
+
+
+def test_serverless_exemption_prescription_carries_no_condition_snippet():
+    r = asa.check_s3_bucket_policy(s3_api(), "my-data", ROLE, "serverless")
+    assert "ForAnyValue" not in r.recommendation and "policy simulator" in r.recommendation
+
+
+def test_no_cause_text_never_claims_an_unread_row_was_read(monkeypatch):
+    _uc(monkeypatch, UC_ROUTES)
+    t = asa.aws_resolve_storage_target("ws", "tok", full_table="main.sales.orders")
+    api = full_api(None)
+    api.deny("iam", "get_role")
+    rep = asa.diagnose_aws_storage(t, "classic", api=api)
+    d = rep.diagnoses[0]
+    assert d.pattern_id == "aws_storage_no_cause_found"
+    assert "IAM Role Trust Policy" in d.root_cause.split("Not read")[1]
+    assert "IAM Role Trust Policy" not in d.root_cause.split("Not read")[0]
 
 
 def test_foreign_opaque_value_is_decidable_against_exact_ids_only():
@@ -55,6 +106,10 @@ def test_foreign_opaque_value_is_decidable_against_exact_ids_only():
     assert asa.evaluate_condition({"StringNotLike": {"aws:SourceVpce": "vpce-1*"}}, ctx) is None
     assert asa.evaluate_condition({"NotIpAddress": {"aws:SourceIp": "1.2.3.0/24"}},
                                   {"aws:SourceIp": asa.Opaque("x")}) is None
+    # ForAnyValue:StringNotLike with the serverless org path present: the path matches -> False
+    org = {"aws:VpceOrgPaths": [asa.SERVERLESS_VPCE_ORG_PATH]}
+    assert asa.evaluate_condition(
+        {"ForAnyValue:StringNotLike": {"aws:VpceOrgPaths": [asa.SERVERLESS_VPCE_ORG_PATH + "*"]}}, org) is False
 
 
 def test_ip_and_bool_and_set_operators():
@@ -62,10 +117,7 @@ def test_ip_and_bool_and_set_operators():
                                   {"aws:SourceIp": "54.1.2.3"}) is False
     assert asa.evaluate_condition({"Bool": {"aws:SecureTransport": "false"}},
                                   {"aws:SecureTransport": "true"}) is False
-    org = {"aws:VpceOrgPaths": [asa.SERVERLESS_VPCE_ORG_PATH]}
-    assert asa.evaluate_condition(
-        {"ForAnyValue:StringNotLike": {"aws:VpceOrgPaths": [asa.SERVERLESS_VPCE_ORG_PATH + "*"]}}, org) is False
-    assert asa.evaluate_condition({"Null": {"aws:SourceVpce": "true"}}, {}) is True
+    assert asa.evaluate_condition({"Null": {"aws:SourceVpce": "true"}}, {"aws:SourceVpce": asa.ABSENT}) is True
 
 
 # ---- bucket policy against each plane ----------------------------------------------

@@ -12,7 +12,7 @@ STOP rule applies unchanged. This file covers only what is different on AWS.
 |---|---|---|
 | **Workspace VPC** (classic compute) | security groups, network ACLs, route tables, NAT / internet / transit gateways, peering, VPC endpoints, VPC DNS settings, Route 53 private zones and Resolver rules, AWS Network Firewall | a **read-only AWS credential**: `aws-access-key-id`, `aws-secret-access-key`, and optionally `aws-role-arn` (a read-only role the key assumes) |
 | **S3 / IAM / KMS** (storage errors) | the bucket, its policy and encryption, the S3 endpoint policy, the storage credential's IAM role (trust + permissions), the KMS key policy | the same read-only AWS credential |
-| **Databricks account** (accounts.cloud.databricks.com) | the workspace network configuration and Databricks' own validation of it, back-end PrivateLink registrations, private access settings, the serverless network policy, NCC private endpoint rules | a **Databricks service principal that is an account admin**: `databricks-client-id`, `databricks-client-secret` (OAuth M2M). This is a Databricks grant; no AWS permission reads this layer |
+| **Databricks account** (accounts.cloud.databricks.com; `.us` for GovCloud) | the workspace network configuration and Databricks' own validation of it, back-end PrivateLink registrations, private access settings, the serverless network policy, NCC private endpoint rules | a **Databricks service principal that is an account admin**: `databricks-client-id`, `databricks-client-secret` (OAuth M2M). This is a Databricks grant; no AWS permission reads this layer |
 
 Pass only names: `answers={'aws_scope': '<scope>'}` for the AWS credential, and
 `answers={'account_id': '<uuid>', 'account_scope': '<scope>'}` for the account layer (`account_scope`
@@ -171,6 +171,9 @@ Describe/Get/List calls instead of Azure ARM GETs).
   give "undecided".
 - Serverless egress to an AWS API endpoint (EC2, STS, IAM, Route 53) under a restricted network policy is
   not documented; if the reachability probe fails, the driver says so and asks for the egress.
+- A credential value pasted into any answer is dropped, never stored or repeated, and the customer is
+  told to rotate it (SKILL.md rule 6 holds on AWS too).
+- Google Cloud workspaces are refused with a plain message; there is no GCP engine.
 - Account-console click paths in the prescriptions follow the documentation at the time of writing and
   are not verified against every account-console version.
 - Not field-verified yet: the AWS engine is covered by offline tests against the AWS API's own request

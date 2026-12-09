@@ -4979,6 +4979,14 @@ def _drive_network_doctor(problem_text="", answers=None, session_path="", base_d
             # Which cloud decides which engine runs. Azure is the default whenever the
             # workspace cannot be identified, so nothing changes for an Azure workspace.
             _cloud = str((answers or {}).get("cloud") or "").strip().lower() or _detect_cloud(problem_text)
+            if _cloud == "gcp":
+                print("[Doctor] This workspace is on Google Cloud, which Network Doctor does not cover.")
+                return {"status": "ERROR", "session_path": "", "error": "unsupported cloud: gcp",
+                        "next_step": "No cell to run. Relay the message below and stop.",
+                        "message": ("Network Doctor diagnoses Azure Databricks and Databricks on AWS. "
+                                    "This workspace is on Google Cloud, so I cannot read its network "
+                                    "configuration, and an Azure or AWS answer would be wrong for it. "
+                                    "Nothing was changed.")}
             _cloud = _cloud if _cloud in ("aws", "azure") else "azure"
             s = {"schema": _SESSION_SCHEMA, "problem": problem_text.strip(), "cloud": _cloud,
                  "path": (_classify_aws(problem_text) if _cloud == "aws" else _classify(problem_text)),

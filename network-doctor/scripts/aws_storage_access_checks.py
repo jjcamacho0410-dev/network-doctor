@@ -285,13 +285,20 @@ _NEGATED = {"StringNotEquals": "StringEquals", "StringNotEqualsIgnoreCase": "Str
             "NotIpAddress": "IpAddress"}
 
 
+ABSENT = object()   # the key is known NOT to be in the request
+
+
 def evaluate_condition(condition, context):
-    """Does a policy Condition block hold for this request? True / False / None (undecidable).
+    """Does a policy Condition block hold for this request? True / False / None (undecided).
 
     `context` maps condition keys (case-insensitive) to a value, a list of values, an
-    `Opaque`, or is missing the key (the key is absent from the request). Supports the
-    String*, Arn*, IpAddress / NotIpAddress, Bool and Null operators with the IfExists
-    suffix and the ForAnyValue: / ForAllValues: set prefixes.
+    `Opaque`, or `ABSENT` (the key is known not to be in the request). A key that is not
+    in `context` at all is UNKNOWN — this run does not know what AWS would send — and any
+    operator on it is undecided rather than guessed.
+
+    Absent-key rules (AWS IAM documentation): a single-valued positive operator is false
+    and a negated one (StringNotEquals, NotIpAddress, ...) is true; `...IfExists` is true;
+    `ForAllValues:` is true on an absent key, `ForAnyValue:` false; `Null: true` is true.
     """
     ctx = {str(k).lower(): v for k, v in (context or {}).items()}
     undecided = False
@@ -311,15 +318,20 @@ def evaluate_condition(condition, context):
 
 
 def _eval_key(op, set_mode, if_exists, ctx, key, patterns):
-    present = key in ctx and ctx[key] is not None
-    if op == "Null":
-        want_absent = str(patterns[0]).lower() == "true"
-        return (not present) if want_absent else present
-    if not present:
-        if if_exists:
+    if key not in ctx:
+        return None                              # unknown: do not guess
+    raw = ctx[key]
+    if raw is ABSENT or raw is None or raw == []:
+        if op == "Null":
+            return str(patterns[0]).lower() == "true"
+        if if_exists or set_mode == "ForAllValues":
             return True
-        return op in _NEGATED       # a negated operator holds when the key is absent
-    values = _as_list(ctx[key])
+        if set_mode == "ForAnyValue":
+            return False
+        return op in _NEGATED
+    if op == "Null":
+        return str(patterns[0]).lower() != "true"
+    values = _as_list(raw)
     if op == "Bool":
         v = values[0]
         if isinstance(v, Opaque):
@@ -329,32 +341,21 @@ def _eval_key(op, set_mode, if_exists, ctx, key, patterns):
     base = _NEGATED.get(op, op)
 
     def one(v):
-        hits = []
-        for p in patterns:
-            hits.append(_ip_match(v, p) if base == "IpAddress" else _str_match(base, v, p))
+        hits = [(_ip_match(v, p) if base == "IpAddress" else _str_match(base, v, p)) for p in patterns]
         if True in hits:
             return True
-        if None in hits:
-            return None
-        return False
+        return None if None in hits else False
 
     per_value = [one(v) for v in values]
+    if negated:
+        per_value = [None if x is None else (not x) for x in per_value]
     if set_mode == "ForAllValues":
-        if negated:
-            per_value = [None if x is None else (not x) for x in per_value]
         if False in per_value:
             return False
         return None if None in per_value else True
-    # Single-valued and ForAnyValue: the condition holds if ANY value matches.
     if True in per_value:
-        matched = True
-    elif None in per_value:
-        matched = None
-    else:
-        matched = False
-    if negated:
-        return None if matched is None else (not matched)
-    return matched
+        return True
+    return None if None in per_value else False
 
 
 def _parse_policy(doc):
@@ -436,20 +437,31 @@ def bucket_policy_denies(policy, context, principal_arn="", account="", bucket="
 
 
 def identity_policy_allows(documents, action, resource_arn, context=None):
-    """True / False / None: do these identity policies allow `action` on `resource_arn`?"""
-    allowed, maybe = False, False
+    """True / False / None: do these identity policies allow `action` on `resource_arn`?
+
+    Keys missing from `context` are unknown, so a condition on them is undecided — never
+    a "not allowed" that would send the customer to add an unconditional Allow.
+    """
+    ctx = {"aws:SecureTransport": "true"}
+    ctx.update(context or {})
+    allowed, maybe, deny_maybe = False, False, False
     for doc in documents:
         for st in _statements(doc):
             if not (_action_matches(st, action) and _resource_matches(st, resource_arn)):
                 continue
-            cond = evaluate_condition(st.get("Condition") or {}, context or {})
-            if st.get("Effect") == "Deny" and cond is True:
-                return False
-            if st.get("Effect") == "Allow":
+            cond = evaluate_condition(st.get("Condition") or {}, ctx)
+            if st.get("Effect") == "Deny":
+                if cond is True:
+                    return False
+                if cond is None:
+                    deny_maybe = True
+            elif st.get("Effect") == "Allow":
                 if cond is True:
                     allowed = True
                 elif cond is None:
                     maybe = True
+    if deny_maybe:
+        return None
     return True if allowed else (None if maybe else False)
 
 
@@ -497,23 +509,38 @@ def check_s3_bucket(api, bucket):
 
 def request_context(compute_type, role_arn="", vpce_ids=(), vpc_id="", nat_ips=(),
                     same_region=True):
-    """The condition keys an S3 request from this compute plane carries."""
+    """The condition keys an S3 request from this compute plane carries.
+
+    Keys this run cannot know are left out (undecided); keys it knows are not sent are
+    `ABSENT`.
+    """
     ctx = {"aws:SecureTransport": "true"}
     if role_arn:
         ctx["aws:PrincipalArn"] = role_arn
+        parts = role_arn.split(":")
+        if len(parts) > 4 and parts[4]:
+            ctx["aws:PrincipalAccount"] = parts[4]
     if compute_type == "serverless":
         if same_region:
             ctx["aws:SourceVpce"] = Opaque("a Databricks serverless VPC endpoint", foreign=True)
             ctx["aws:SourceVpc"] = Opaque("a Databricks serverless VPC", foreign=True)
             ctx["aws:VpceOrgPaths"] = [SERVERLESS_VPCE_ORG_PATH]
+            ctx["aws:SourceIp"] = Opaque("a private address in a Databricks VPC")
         else:
+            ctx["aws:SourceVpce"] = ABSENT
+            ctx["aws:SourceVpc"] = ABSENT
+            ctx["aws:VpceOrgPaths"] = ABSENT
             ctx["aws:SourceIp"] = Opaque("a Databricks serverless public address")
         return ctx
     if vpce_ids and same_region:
         ctx["aws:SourceVpce"] = list(vpce_ids)
         if vpc_id:
             ctx["aws:SourceVpc"] = vpc_id
+        ctx["aws:SourceIp"] = Opaque("a private address in your VPC")
     elif nat_ips:
+        ctx["aws:SourceVpce"] = ABSENT
+        ctx["aws:SourceVpc"] = ABSENT
+        ctx["aws:VpceOrgPaths"] = ABSENT
         ctx["aws:SourceIp"] = list(nat_ips)
     else:
         ctx["aws:SourceVpce"] = Opaque("unknown")
@@ -590,13 +617,15 @@ def _bucket_policy_fix(bucket, verdict, compute_type, vpce_ids):
     conds = {c.lower() for c in verdict.get("conditions") or []}
     sid = verdict.get("statement") or "the Deny statement"
     if compute_type == "serverless" and ("aws:sourcevpce" in conds or "aws:sourcevpc" in conds):
-        return (f"In the bucket policy of `{bucket}`, exempt serverless compute from `{sid}`. Databricks "
-                "documents restricting by the serverless VPCs' organization path: add a condition "
-                f"`\"ForAnyValue:StringNotLike\": {{\"aws:VpceOrgPaths\": [\"{SERVERLESS_VPCE_ORG_PATH}*\"]}}` "
-                "to the Deny (so it no longer applies to requests from those endpoints), or add "
-                "`aws:PrincipalArn` of the storage credential's role to an exception. See "
-                "docs.databricks.com/aws/en/security/network/serverless-network-security/"
-                "serverless-firewall-config.")
+        return (f"Statement `{sid}` of the bucket policy of `{bucket}` allows only your own VPC "
+                "endpoints, and serverless reaches S3 through Databricks-managed ones. Change it so "
+                "requests from the Databricks serverless VPCs are also allowed — Databricks documents "
+                f"identifying them by the AWS Organizations path `{SERVERLESS_VPCE_ORG_PATH}` "
+                "(condition key aws:VpceOrgPaths) at docs.databricks.com/aws/en/security/network/"
+                "serverless-network-security/serverless-firewall-config. Check the edited policy with "
+                "the IAM policy simulator, for a request through your endpoint, one through the "
+                "serverless path, and one from the internet, before you save it: a Deny condition "
+                "written the wrong way round opens the bucket.")
     if compute_type == "serverless" and "aws:sourceip" in conds:
         return (f"The bucket is in another region, so serverless reaches it from public addresses. "
                 f"Add the Databricks serverless ranges for your region (published at "
@@ -734,18 +763,19 @@ def check_iam_role_permissions(api, role_arn, bucket, prefix="", read_only=False
     obj = f"arn:aws:s3:::{bucket}/{(prefix.rstrip('/') + '/') if prefix else ''}x"
     res = {"object": obj, "bucket": f"arn:aws:s3:::{bucket}"}
     just_docs = [d for _n, d in docs]
+    ictx = {"aws:PrincipalArn": role_arn}
     missing_read, missing_write, undecided = [], [], []
     for action, kind in _READ_ACTIONS:
-        v = identity_policy_allows(just_docs, action, res[kind])
+        v = identity_policy_allows(just_docs, action, res[kind], ictx)
         (missing_read if v is False else undecided if v is None else []).append(action)
     for action, kind in _WRITE_ACTIONS:
-        if identity_policy_allows(just_docs, action, res[kind]) is False:
+        if identity_policy_allows(just_docs, action, res[kind], ictx) is False:
             missing_write.append(action)
-    self_assume = identity_policy_allows(just_docs, "sts:AssumeRole", role_arn)
+    self_assume = identity_policy_allows(just_docs, "sts:AssumeRole", role_arn, ictx)
     kms_missing = []
     if kms_key:
         for action in ("kms:Decrypt", "kms:GenerateDataKey"):
-            if identity_policy_allows(just_docs, action, kms_key) is False:
+            if identity_policy_allows(just_docs, action, kms_key, ictx) is False:
                 kms_missing.append(action)
     meta = {"role": role_arn, "policies": [n for n, _d in docs], "missing_read": missing_read,
             "missing_write": missing_write, "undecided": undecided,
@@ -759,9 +789,7 @@ def check_iam_role_permissions(api, role_arn, bucket, prefix="", read_only=False
             (f"IAM role `{name}` is not allowed {', '.join(missing_read)} on {scope} by any of its "
              f"policies ({', '.join(meta['policies']) or 'none attached'})." + caveat),
             duration_ms=ms, metadata=meta,
-            recommendation=(f"Add to a policy on `{name}`: Allow s3:GetObject, s3:PutObject, "
-                            f"s3:DeleteObject on `arn:aws:s3:::{bucket}/*` and s3:ListBucket, "
-                            f"s3:GetBucketLocation on `arn:aws:s3:::{bucket}`."))
+            recommendation=_permission_fix(name, bucket, prefix, missing_read))
     notes = []
     if missing_write and not read_only:
         notes.append(f"it lacks {', '.join(missing_write)}, so writes through this credential fail")
@@ -779,7 +807,21 @@ def check_iam_role_permissions(api, role_arn, bucket, prefix="", read_only=False
         recommendation=(f"Add sts:AssumeRole on `{role_arn}` to the role's policy." if self_assume is False else ""))
 
 
-def check_kms_key_access(api, key_arn, role_arn):
+def _permission_fix(role_name, bucket, prefix, actions):
+    obj = f"arn:aws:s3:::{bucket}/{(prefix.rstrip('/') + '/') if prefix else ''}*"
+    stmts = []
+    objs = [a for a in actions if a in ("s3:GetObject", "s3:PutObject", "s3:DeleteObject")]
+    bkt = [a for a in actions if a not in objs]
+    if objs:
+        stmts.append({"Effect": "Allow", "Action": objs, "Resource": obj})
+    if bkt:
+        stmts.append({"Effect": "Allow", "Action": bkt, "Resource": f"arn:aws:s3:::{bucket}"})
+    return (f"Add the missing permission(s) to a policy on `{role_name}` (IAM > Roles > {role_name} > "
+            "Add permissions > Create inline policy):\n"
+            + json.dumps({"Version": "2012-10-17", "Statement": stmts}))
+
+
+def check_kms_key_access(api, key_arn, role_arn, read_only=True):
     t0 = time.time()
     if not key_arn:
         return _na("KMS Key Access", "(no key)", "The bucket does not use a customer KMS key.")
@@ -815,8 +857,10 @@ def check_kms_key_access(api, key_arn, role_arn):
          + (" (the key is in another account)" if meta["cross_account"] else "")
          + ". Reading an object then fails with AccessDenied even when the S3 permissions are right."),
         duration_ms=ms, metadata=meta,
-        recommendation=(f"Add to the key policy of {key_arn}: Allow kms:Decrypt, kms:Encrypt, "
-                        f"kms:GenerateDataKey* for principal `{role_arn}`."))
+        recommendation=(f"Add to the key policy of {key_arn} an Allow of kms:Decrypt for principal "
+                        f"`{role_arn}`" + ("" if read_only else
+                                          ", plus kms:GenerateDataKey and kms:Encrypt for writes")
+                        + "."))
 
 
 def check_s3_endpoint_policy(checker, bucket):
@@ -897,8 +941,11 @@ def check_serverless_storage_policy(account_host, account_id, workspace_id, toke
     if via_external_location and not cross:
         return CheckResult("Serverless Network Policy (storage)", bucket, Status.PASS,
                            (f"Network policy `{pid}` restricts egress, and `{bucket}` is reached through a "
-                            "Unity Catalog external location in the workspace's region, which a restricted "
-                            "policy allows without a separate entry."), duration_ms=ms, metadata=meta)
+                            "Unity Catalog external location in the workspace's region. Databricks documents "
+                            "that a restricted policy still allows destinations configured through Unity "
+                            "Catalog external locations (docs.databricks.com/aws/en/security/network/"
+                            "serverless-network-security/network-policies), so no separate entry is needed."),
+                           duration_ms=ms, metadata=meta)
     dry = _product_in_dry_run(egress.get("policy_enforcement") or {}, None)
     why = ("the bucket is in another region, and cross-region buckets must be listed explicitly"
            if cross else "the path is not reached through a Unity Catalog external location")
@@ -1021,7 +1068,8 @@ def diagnose_aws_storage(target, compute_type, api=None, checker=None, workspace
         api, cred.get("role_arn", ""), bucket, t.get("prefix", ""), read_only=bool(cred.get("read_only")),
         kms_key=bmeta.get("kms_key", "") if bmeta.get("sse_algorithm", "").startswith("aws:kms") else "")
     kms = bmeta.get("kms_key", "") if str(bmeta.get("sse_algorithm", "")).startswith("aws:kms") else ""
-    rows["aws_kms"] = (check_kms_key_access(api, kms, cred.get("role_arn", "")) if kms and cred.get("role_arn")
+    rows["aws_kms"] = (check_kms_key_access(api, kms, cred.get("role_arn", ""), bool(cred.get("read_only")))
+                       if kms and cred.get("role_arn")
                        else _na("KMS Key Access", bucket, "The bucket does not use a customer KMS key."
                                 if not kms else "Not applicable — no storage credential role to check."))
     return _storage_report(t, rows, compute_type)
@@ -1127,13 +1175,16 @@ def _storage_report(target, rows, compute_type, credential_free=False):
                 prescription=["Re-run with a read-only AWS credential in a Databricks secret scope; I "
                               "check the network side first, then the IAM role."], fix_order=1)]
         else:
+            read = [getattr(c, "check_name", k) for k, c in rows.items()
+                    if k.startswith("aws_") and getattr(c.status, "value", "") in ("pass", "warn")]
             diags = [Diagnosis(
                 pattern_id="aws_storage_no_cause_found",
                 title="Nothing read explains the access denial",
                 severity=Severity.INFO, confidence="low", layer="",
-                root_cause=("The bucket, its policy, the endpoint policy, the role's trust and "
-                            "permissions and the key were read and none of them denies this request"
-                            + (f". Not read: {', '.join(unread)}" if unread else "") + "."),
+                root_cause=((f"What was read — {', '.join(read)} — does not deny this request"
+                             if read else "Nothing on the AWS side could be read")
+                            + (f". Not read, and so not ruled out: {', '.join(unread)}" if unread else "")
+                            + "."),
                 prescription=["Check permission boundaries and organization SCPs on the role, which "
                               "this run does not evaluate.",
                               "Check the Unity Catalog privileges of the user (READ FILES / SELECT on "

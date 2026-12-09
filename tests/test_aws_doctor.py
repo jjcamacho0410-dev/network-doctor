@@ -284,3 +284,50 @@ def test_azure_session_never_enters_the_aws_driver(monkeypatch):
                                     base_dir=tempfile.mkdtemp())
     assert res["status"] == "NEED_INPUT" and not called
     assert res["reference_doc"] == "reference/PATH_A_connectivity.md"
+
+
+# ---- review findings ----------------------------------------------------------------
+
+def test_a_pasted_access_key_is_refused_never_stored_or_repeated(env):
+    # Built at runtime so no key-shaped literal sits in the source (secret scanners).
+    fake_key = "AK" + "IA" + "Q" * 16
+    res, _ = drive("classic cluster cannot reach sql01.corp.internal on port 1433",
+                   {"analysis_depth": "deep"}, {"compute_type": "classic"},
+                   {"cluster_id": "1209-123456-abcd1234"}, {"aws_scope": fake_key})
+    assert res["status"] == "NEED_INPUT" and qid(res) == "aws_scope"
+    q = res["questions"][0]["question"]
+    assert "rotate it" in q and fake_key not in q
+    assert fake_key not in open(res["session_path"]).read()
+
+
+def test_an_invalid_scope_name_is_not_used():
+    assert aws_doctor._SCOPE_RE.match("nd-aws_read.1@x")
+    assert not aws_doctor._SCOPE_RE.match("my scope; rm -rf")
+
+
+def test_a_result_from_superseded_code_is_not_served_again(env, monkeypatch):
+    res, _ = drive("cluster 1209-123456-abcd1234 terminated with NPIP_TUNNEL_SETUP_FAILURE", {"aws_scope": "none"})
+    assert res["status"] == "DONE"
+    monkeypatch.setattr(doctor, "_build_changed", lambda s: True)
+    again = doctor.run_network_doctor(session_path=res["session_path"])
+    assert again["status"] == "STALE_SESSION" and again["build_changed"] is True
+
+
+def test_govcloud_workspaces_use_the_govcloud_account_console():
+    assert aws_doctor.account_host_for("dbc-1.cloud.databricks.us") == "https://accounts.cloud.databricks.us"
+    assert aws_doctor.account_host_for("dbc-1.cloud.databricks.com") == "https://accounts.cloud.databricks.com"
+
+
+def test_a_gcp_workspace_gets_a_clear_refusal(monkeypatch):
+    monkeypatch.setattr(doctor, "_detect_cloud", lambda *a, **k: "gcp")
+    res = doctor.run_network_doctor("cannot reach db:5432", base_dir=tempfile.mkdtemp())
+    assert res["status"] == "ERROR" and "Google Cloud" in res["message"]
+
+
+def test_cluster_start_without_network_record_asks_for_the_vpc_not_a_declined_account(env, monkeypatch):
+    monkeypatch.setattr(aws_doctor, "_account_token", lambda s: (None, "HTTP 403"))
+    res, _ = drive("cluster 1209-123456-abcd1234 terminated with NPIP_TUNNEL_SETUP_FAILURE",
+                   {"aws_scope": "nd-aws"}, {"account_id": "12345678-1234-1234-1234-123456789abc"})
+    assert res["status"] in ("NEED_INPUT", "DONE")
+    sess = json.load(open(res["session_path"]))
+    assert not sess["answers"].get("account_declined")

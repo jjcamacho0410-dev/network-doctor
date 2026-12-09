@@ -16,7 +16,9 @@ Quote it if you need help with a result.
   in use, the storage credential's IAM role, and the KMS key. It needs a read-only AWS credential in
   a secret scope (the exact Describe / Get / List policy is in `reference/PATH_AWS.md`), and checks
   that credential can read everything before it diagnoses. Azure workspaces behave exactly as
-  before. Not yet field-verified on AWS: it is covered by offline tests.
+  before. Not yet field-verified on AWS: it is covered by offline tests. One visible effect on
+  Azure: a diagnosis saved before this update is reported as produced by an older build and is
+  re-run rather than shown again, as after any update of the engine.
 
 - **The tool checks it can read your Azure setup before it diagnoses.** On a deep run it
   confirms the service principal can read every resource the diagnosis uses. If something is
