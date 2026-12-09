@@ -483,7 +483,9 @@ def check_s3_bucket(api, bucket):
             kms_key = d.get("KMSMasterKeyID", kms_key)
     elif enc["kind"] != "not_found":
         enc_note = f" Default encryption not read ({enc['error']})."
-    meta = {"exists": True, "region": region, "cross_region": bool(api.region and region != api.region),
+    known = getattr(api, "region_known", True)
+    meta = {"exists": True, "region": region,
+            "cross_region": bool(known and api.region and region != api.region),
             "sse_algorithm": algo, "kms_key": kms_key, "encryption_unread": bool(enc_note)}
     msg = (f"Bucket `{bucket}` is in {region}"
            + (f" (the workspace is in {api.region}: cross-region)" if meta["cross_region"] else "")

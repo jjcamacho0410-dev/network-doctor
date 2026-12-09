@@ -180,7 +180,8 @@ _BUILD_MODULES = (
     "models.py", "classic_probers.py", "azure_infra_checks.py", "topology.py",
     "storage_access_checks.py", "cluster_start_checks.py", "serverless_ncc_checks.py",
     "correlation_engine.py", "orchestrator.py", "report_builder.py", "secret_utils.py",
-    "doctor.py",
+    "doctor.py", "aws_api.py", "aws_infra_checks.py", "aws_correlation.py", "aws_connectivity.py",
+    "aws_cluster_start_checks.py", "aws_storage_access_checks.py", "aws_doctor.py",
 )
 _BUILD_FINGERPRINT = ""
 
@@ -296,6 +297,20 @@ def _decorate(res, path_label):
     if hint and res.get("status") == "IN_PROGRESS" and "reference_hint" not in res:
         res["reference_hint"] = hint
     return res
+
+
+def _detect_cloud(problem_text=""):
+    """'aws' or 'azure' (or "" when unknown): the workspace hostname first, the text second."""
+    try:
+        from aws_doctor import detect_cloud
+        return detect_cloud(problem_text)
+    except Exception:
+        return ""
+
+
+def _classify_aws(problem_text):
+    from aws_doctor import classify_aws
+    return classify_aws(problem_text)
 
 
 def _classify(problem_text):
@@ -2916,6 +2931,9 @@ _LAYER_LABEL = {
     # customer to the wrong Azure blade : the storage account was
     # correctly configured; a Deny rule on the hub firewall was dropping the traffic.
     "forced-tunnel-egress": "classic — forced-tunnel egress path (hub firewall / UDR)",
+    "aws-classic-vpc": "classic — workspace VPC layer (AWS)",
+    "aws-serverless": "serverless — Databricks account network policy / NCC (AWS)",
+    "aws-storage": "S3 / IAM layer (AWS)",
 }
 
 # ---------------------------------------------------------------------------
@@ -4958,8 +4976,13 @@ def _drive_network_doctor(problem_text="", answers=None, session_path="", base_d
                 return res
             print("[Doctor] Resuming existing session (this is normal after a reset; do not delete it).")
         else:
-            s = {"schema": _SESSION_SCHEMA, "problem": problem_text.strip(),
-                 "path": _classify(problem_text), "stage": "intake", "answers": {},
+            # Which cloud decides which engine runs. Azure is the default whenever the
+            # workspace cannot be identified, so nothing changes for an Azure workspace.
+            _cloud = str((answers or {}).get("cloud") or "").strip().lower() or _detect_cloud(problem_text)
+            _cloud = _cloud if _cloud in ("aws", "azure") else "azure"
+            s = {"schema": _SESSION_SCHEMA, "problem": problem_text.strip(), "cloud": _cloud,
+                 "path": (_classify_aws(problem_text) if _cloud == "aws" else _classify(problem_text)),
+                 "stage": "intake", "answers": {},
                  "checkpoint_path": "", "base_dir": base_dir or "",
                  # which build of the diagnostic produced this session, so a later
                  # resume can refuse to present findings from superseded code.
@@ -4985,6 +5008,12 @@ def _drive_network_doctor(problem_text="", answers=None, session_path="", base_d
                     s["answers"].setdefault("storage_account", _acct)
                 if _host:
                     s["answers"].setdefault("storage_host", _host)
+
+    # Databricks on AWS has its own engine (aws_doctor.py) behind this same entry point:
+    # same statuses, same one-question-at-a-time contract, same DONE payload.
+    if s.get("cloud") == "aws":
+        from aws_doctor import drive_aws
+        return drive_aws(s, path, {k: v for k, v in (answers or {}).items() if k != "cloud"})
 
     if answers:
         s["answers"].update({k: v for k, v in answers.items() if v not in (None, "")})
