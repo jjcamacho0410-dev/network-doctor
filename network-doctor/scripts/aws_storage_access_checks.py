@@ -190,43 +190,6 @@ def aws_resolve_storage_target(workspace_url, token, full_table="", bucket="", p
     return out
 
 
-def check_uc_storage_validation(workspace_url, token, target):
-    """Unity Catalog's own read-only test of the credential against the path."""
-    t0 = time.time()
-    cred = (target or {}).get("credential") or {}
-    label = (target or {}).get("url") or (target or {}).get("bucket") or "(storage)"
-    if not cred.get("name") or not (target or {}).get("external_location"):
-        return _na("Unity Catalog Credential Validation", label,
-                   "Not run — no external location / storage credential covers this path, so "
-                   "there is no Unity Catalog credential to validate.")
-    st, data, err = _uc_request("POST", workspace_url, token,
-                                "/api/2.1/unity-catalog/validate-storage-credentials",
-                                body={"storage_credential_name": cred["name"],
-                                      "url": target["url"], "read_only": True})
-    if err:
-        return CheckResult("Unity Catalog Credential Validation", label, Status.SKIP,
-                           f"Not read — Unity Catalog did not run the validation ({err}).",
-                           metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
-    results = (data or {}).get("results") or []
-    failed = [r for r in results if str(r.get("result", "")).upper() == "FAIL"]
-    meta = {"results": results, "failed": [r.get("operation") for r in failed],
-            "credential": cred.get("name"), "url": target["url"]}
-    ms = (time.time() - t0) * 1000
-    ran = ", ".join(f"{r.get('operation')}={r.get('result')}" for r in results) or "no results"
-    note = (" This test runs from the Databricks control plane, not from your compute, so a "
-            "block that depends on where the request comes from (a VPC endpoint or address "
-            "condition) can pass here and still fail on your cluster.")
-    if failed:
-        return CheckResult(
-            "Unity Catalog Credential Validation", label, Status.FAIL,
-            (f"Unity Catalog's own read-only test of credential `{cred['name']}` on {target['url']} "
-             f"failed: " + "; ".join(f"{r.get('operation')}: {r.get('message') or 'FAIL'}" for r in failed)
-             + "."), duration_ms=ms, metadata=meta)
-    return CheckResult("Unity Catalog Credential Validation", label, Status.PASS,
-                       f"Unity Catalog's read-only test of credential `{cred['name']}` passed ({ran})."
-                       + note, duration_ms=ms, metadata=meta)
-
-
 # ---------------------------------------------------------------------------
 # A small IAM policy evaluator
 # ---------------------------------------------------------------------------
@@ -966,7 +929,6 @@ def check_serverless_storage_policy(account_host, account_id, workspace_id, toke
 
 AWS_STORAGE_ROWS = (
     ("storage_target", "Storage Target"),
-    ("aws_uc_validation", "Unity Catalog Credential Validation"),
     ("aws_s3_bucket", "S3 Bucket"),
     ("aws_serverless_storage_policy", "Serverless Network Policy (storage)"),
     ("aws_s3_bucket_policy", "S3 Bucket Policy"),
@@ -1000,7 +962,7 @@ def _target_row(target):
 
 def _unchecked(reason):
     out = {}
-    for key, label in AWS_STORAGE_ROWS[2:]:
+    for key, label in AWS_STORAGE_ROWS[1:]:
         out[key] = CheckResult(label, "(not read)", Status.SKIP, f"Not checked — {reason}.",
                                metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
     return out
@@ -1012,8 +974,6 @@ def diagnose_aws_storage(target, compute_type, api=None, checker=None, workspace
     cred = t.get("credential") or {}
     bucket = t.get("bucket", "")
     rows = {"storage_target": _target_row(t)}
-    if workspace_url and token:
-        rows["aws_uc_validation"] = check_uc_storage_validation(workspace_url, token, t)
     if api is None or not bucket:
         rows.update(_unchecked(not_checked_reason or ("no AWS credential was provided" if bucket
                                                       else "no S3 bucket was identified")))
@@ -1146,15 +1106,6 @@ def _compose(rows, compute_type):
             d.root_cause += (" Fix the network-side block first: until it is fixed, this one is not "
                              "what the request fails on.")
     out = network + identity
-    uc = rows.get("aws_uc_validation")
-    if not out and st("aws_uc_validation") == "fail":
-        out.append(_d("aws_storage_uc_validation_failed",
-                      "Unity Catalog's own test of the credential fails", Severity.HIGH,
-                      uc.message + " Nothing this run read about the bucket or the role explains it.",
-                      [("aws_uc_validation", uc.message)],
-                      ["Read the validation messages above: they come from S3 itself.",
-                       "Check permission boundaries and organization SCPs on the role, which this "
-                       "run does not evaluate."], confidence="medium"))
     return out
 
 

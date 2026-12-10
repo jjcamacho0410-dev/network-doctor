@@ -263,8 +263,10 @@ def test_serverless_policy_unreadable_is_unverified(monkeypatch):
 
 # ---- the UC side and the whole diagnosis -------------------------------------------
 
-def _uc(monkeypatch, routes):
+def _uc(monkeypatch, routes, calls=None):
     def fake(method, workspace_url, token, path, params=None, body=None, timeout=20):
+        if calls is not None:
+            calls.append((method, path))
         for prefix, resp in routes.items():
             if path.startswith(prefix):
                 return resp if isinstance(resp, tuple) else (200, resp, "")
@@ -279,8 +281,6 @@ UC_ROUTES = {
         {"name": "sales", "url": "s3://my-data/sales", "credential_name": "sales-cred"}]},
     "/api/2.1/unity-catalog/storage-credentials/": {"aws_iam_role": {
         "role_arn": ROLE, "external_id": EXT, "unity_catalog_iam_arn": asa.UC_MASTER_ROLE["aws"]}},
-    "/api/2.1/unity-catalog/validate-storage-credentials": {"results": [
-        {"operation": "READ", "result": "PASS"}, {"operation": "LIST", "result": "PASS"}]},
 }
 
 
@@ -331,11 +331,22 @@ def test_missing_bucket_is_named():
     assert rep.diagnoses[0].pattern_id == "aws_storage_bucket_not_found"
 
 
+def test_storage_path_only_reads_unity_catalog(monkeypatch):
+    # validate-storage-credentials is a POST that, live, tried to provision file-event
+    # resources (sns:CreateTopic) in the customer's account even with read_only=True.
+    calls = []
+    _uc(monkeypatch, UC_ROUTES, calls)
+    t = asa.aws_resolve_storage_target("ws", "tok", full_table="main.sales.orders")
+    asa.diagnose_aws_storage(t, "serverless", api=None, workspace_url="ws", token="tok",
+                             not_checked_reason="you chose the simple analysis")
+    assert calls and all(m == "GET" for m, _ in calls)
+    assert not any("validate" in p for _, p in calls)
+
+
 def test_credential_free_report_names_no_aws_object(monkeypatch):
     _uc(monkeypatch, UC_ROUTES)
     t = asa.aws_resolve_storage_target("ws", "tok", full_table="main.sales.orders")
     rep = asa.diagnose_aws_storage(t, "serverless", api=None, workspace_url="ws", token="tok",
                                    not_checked_reason="you chose the simple analysis")
     assert [d.pattern_id for d in rep.diagnoses] == ["aws_storage_needs_credential"]
-    assert rep.checks["aws_uc_validation"].status == Status.PASS
-    assert all(rep.checks[k].status == Status.SKIP for k, _ in asa.AWS_STORAGE_ROWS[2:])
+    assert all(rep.checks[k].status == Status.SKIP for k, _ in asa.AWS_STORAGE_ROWS[1:])

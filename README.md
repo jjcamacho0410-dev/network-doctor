@@ -88,7 +88,7 @@ workspace's cloud is detected from its hostname, so there is nothing to choose.
 | Path | What it reads on AWS |
 |---|---|
 | **A — Connectivity** | Classic: the probes on your cluster, then the workspace VPC on the path — security group, network ACL (both directions), route table, peering / transit gateway, VPC endpoints, VPC DNS / Route 53 private zones / Resolver rules, the NAT egress path and any AWS Network Firewall. Serverless: the Databricks account's network policy and NCC private endpoint rules. |
-| **B — Storage / UC** | Network first: the bucket policy evaluated against the compute plane in use (why it can work on classic and fail on serverless), the S3 endpoint policy, the serverless network policy. Then identity: the storage credential's IAM role trust policy (Unity Catalog role, external id, self-assuming), its S3 permissions, the KMS key. Plus Unity Catalog's own read-only credential validation. |
+| **B — Storage / UC** | Network first: the bucket policy evaluated against the compute plane in use (why it can work on classic and fail on serverless), the S3 endpoint policy, the serverless network policy. Then identity: the storage credential's IAM role trust policy (Unity Catalog role, external id, self-assuming), its S3 permissions, the KMS key. |
 | **C — Cluster start** | The termination code, the workspace network configuration and Databricks' own validation of it, subnets, the required security-group and network-ACL rules, the egress path, S3 / STS / Kinesis endpoints, back-end PrivateLink, and a Network Firewall's allow-list. Capacity, quota and IAM launch failures are named as not-network. |
 
 Credentials, by secret-scope key name only: a **read-only AWS credential** (`aws-access-key-id`,
@@ -382,11 +382,9 @@ admin only for the optional serverless NCC checks.
 **On AWS** the same holds: only Describe / Get / List calls to the AWS APIs (EC2, Route 53, Network
 Firewall, S3 bucket configuration, IAM, KMS key policies) and GETs to the Databricks account API.
 Nothing in AWS is created, modified or deleted, and no object data is read. The policy that grants
-exactly this is in `network-doctor/reference/PATH_AWS.md`. One call is a `POST`: on a storage error
-the doctor asks Unity Catalog to validate the storage credential
-(`/api/2.1/unity-catalog/validate-storage-credentials`, as you, with `read_only: true`). Unity Catalog
-then tests only that it can read and list the path, so object names under it may be listed; nothing
-is written or changed.
+exactly this is in `network-doctor/reference/PATH_AWS.md`. Unity Catalog is only read (`GET`): the doctor does not call
+`validate-storage-credentials`, because that `POST` can make Unity Catalog provision file-event
+resources in your AWS account.
 
 **Data residency.** No data leaves your workspace and your Azure tenant or AWS account. All Azure and
 Databricks API calls appear in your own audit logs.

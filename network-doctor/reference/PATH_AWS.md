@@ -134,8 +134,9 @@ must be ESTABLISHED and enabled), and otherwise the destination's own firewall, 
 Databricks serverless addresses published at https://www.databricks.com/networking/v1/ip-ranges.json.
 
 **Path B** — network before IAM. The Unity Catalog chain (table → external location by longest prefix →
-storage credential → IAM role) and Unity Catalog's own read-only credential validation (it runs from the
-control plane, so it can pass while the compute is denied). Then: the bucket (exists, region, SSE-KMS),
+storage credential → IAM role), read with GETs only. Unity Catalog's `validate-storage-credentials` is
+deliberately NOT called: it is a POST that, on a live workspace, tried to provision file-event resources
+(`sns:CreateTopic`) in the customer's account even with `read_only: true`. Then: the bucket (exists, region, SSE-KMS),
 the serverless network policy (a restricted policy allows external-location buckets in the workspace's
 region implicitly; cross-region buckets and direct paths must be listed), the **bucket policy**, evaluated
 against the compute plane in use — classic arrives through the workspace's S3 gateway endpoint or its NAT
