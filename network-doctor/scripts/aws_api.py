@@ -172,19 +172,31 @@ def get_aws_account_token(account_id, client_id, client_secret, account_host=AWS
 
     The service principal must be an account admin to read the network objects. A 401
     here is a wrong client id/secret or account id; it says nothing about roles.
+
+    Every account call the doctor makes is a GET, so it asks for the read-only scope
+    `all-apis:read` first. A token cannot exceed the scopes of the secret it is minted
+    from, and an older secret created before scope selection may carry only `all-apis`;
+    only when the endpoint refuses the scope itself does it ask for `all-apis`.
     """
     if not (account_id and client_id and client_secret):
         return _TokenResult("", "account id, client id and client secret are all required")
     try:
         import requests
-        resp = requests.post(
-            f"{account_host.rstrip('/')}/oidc/accounts/{account_id}/v1/token",
-            auth=(client_id, client_secret),
-            data={"grant_type": "client_credentials", "scope": "all-apis"},
-            timeout=timeout)
     except Exception as exc:
-        return _TokenResult("", f"{account_host} was not reachable from this runtime "
-                                f"({exc.__class__.__name__})")
+        return _TokenResult("", f"the requests library is unavailable ({exc.__class__.__name__})")
+    resp = None
+    for scope in ACCOUNT_TOKEN_SCOPES:
+        try:
+            resp = requests.post(
+                f"{account_host.rstrip('/')}/oidc/accounts/{account_id}/v1/token",
+                auth=(client_id, client_secret),
+                data={"grant_type": "client_credentials", "scope": scope},
+                timeout=timeout)
+        except Exception as exc:
+            return _TokenResult("", f"{account_host} was not reachable from this runtime "
+                                    f"({exc.__class__.__name__})")
+        if resp.status_code == 200 or not _is_scope_refusal(resp):
+            break
     if resp.status_code != 200:
         return _TokenResult("", f"HTTP {resp.status_code} from the Databricks token endpoint "
                                 f"({(resp.text or '')[:160]})")
@@ -192,6 +204,22 @@ def get_aws_account_token(account_id, client_id, client_secret, account_host=AWS
         return _TokenResult(resp.json().get("access_token", ""))
     except Exception:
         return _TokenResult("", "the Databricks token endpoint returned a non-JSON body")
+
+
+# Narrowest first: every account read is a GET, which `all-apis:read` covers.
+ACCOUNT_TOKEN_SCOPES = ("all-apis:read", "all-apis")
+
+
+def _is_scope_refusal(resp):
+    """True when the token endpoint refused the requested scope, not the credential.
+
+    A wrong client id/secret is also a 4xx, but retrying with another scope cannot fix it,
+    so only a body that names the scope earns the fallback.
+    """
+    if resp.status_code not in (400, 401, 403):
+        return False
+    text = (resp.text or "").lower()
+    return "invalid_scope" in text or ("scope" in text and ("not assigned" in text or "invalid" in text))
 
 
 # ---------------------------------------------------------------------------

@@ -484,7 +484,8 @@ _SETUP_AWS = (
 _SETUP_ACCOUNT = (
     "Here is how to create it. In your Databricks Account Console > User management > "
     "Service principals: create one (or pick one), give it the **Account admin** role, and generate an "
-    "OAuth secret for it. Then, in YOUR OWN terminal:\n"
+    "OAuth secret for it with scope **All APIs** and access **Read-only** — I only ever read the account, "
+    "never change it. Then, in YOUR OWN terminal:\n"
     "```\n"
     "databricks secrets create-scope <scope-name>      # or reuse the AWS scope\n"
     "databricks secrets put-secret <scope-name> databricks-client-id\n"

@@ -94,7 +94,8 @@ workspace's cloud is detected from its hostname, so there is nothing to choose.
 Credentials, by secret-scope key name only: a **read-only AWS credential** (`aws-access-key-id`,
 `aws-secret-access-key`, optionally `aws-role-arn`) for the VPC, S3, IAM and KMS reads, and, for the
 account layer, a **Databricks service principal that is an account admin** (`databricks-client-id`,
-`databricks-client-secret`). The exact IAM policy — Describe / Get / List only — is in
+`databricks-client-secret`; generate its OAuth secret with scope **All APIs** and access **Read-only**,
+since the account is only ever read). The exact IAM policy — Describe / Get / List only — is in
 [`network-doctor/reference/PATH_AWS.md`](network-doctor/reference/PATH_AWS.md).
 
 ---
@@ -381,7 +382,11 @@ admin only for the optional serverless NCC checks.
 **On AWS** the same holds: only Describe / Get / List calls to the AWS APIs (EC2, Route 53, Network
 Firewall, S3 bucket configuration, IAM, KMS key policies) and GETs to the Databricks account API.
 Nothing in AWS is created, modified or deleted, and no object data is read. The policy that grants
-exactly this is in `network-doctor/reference/PATH_AWS.md`.
+exactly this is in `network-doctor/reference/PATH_AWS.md`. One call is a `POST`: on a storage error
+the doctor asks Unity Catalog to validate the storage credential
+(`/api/2.1/unity-catalog/validate-storage-credentials`, as you, with `read_only: true`). Unity Catalog
+then tests only that it can read and list the path, so object names under it may be listed; nothing
+is written or changed.
 
 **Data residency.** No data leaves your workspace and your Azure tenant or AWS account. All Azure and
 Databricks API calls appear in your own audit logs.

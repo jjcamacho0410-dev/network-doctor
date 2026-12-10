@@ -161,6 +161,47 @@ def test_account_token_failure_is_reported_not_raised():
     assert str(tok) == "" and "not reachable" in tok.error
 
 
+class _Resp:
+    def __init__(self, status, text="", body=None):
+        self.status_code, self.text, self._body = status, text, body
+
+    def json(self):
+        return self._body
+
+
+def _token_endpoint(monkeypatch, replies):
+    """Replace requests.post with a token endpoint that answers per requested scope."""
+    import requests
+    asked = []
+
+    def fake_post(url, auth=None, data=None, timeout=None):
+        asked.append(data["scope"])
+        return replies[data["scope"]]
+    monkeypatch.setattr(requests, "post", fake_post)
+    return asked
+
+
+def test_account_token_asks_read_only_scope_first(monkeypatch):
+    asked = _token_endpoint(monkeypatch, {"all-apis:read": _Resp(200, body={"access_token": "t-read"})})
+    tok = aws_api.get_aws_account_token("acc", "cid", "sec")
+    assert str(tok) == "t-read" and asked == ["all-apis:read"]
+
+
+def test_account_token_falls_back_to_all_apis_only_on_a_scope_refusal(monkeypatch):
+    refusal = _Resp(403, '{"error":"access_denied","error_description":"Scopes \'all-apis:read\' '
+                         'are not assigned to the client"}')
+    asked = _token_endpoint(monkeypatch, {"all-apis:read": refusal,
+                                          "all-apis": _Resp(200, body={"access_token": "t-full"})})
+    tok = aws_api.get_aws_account_token("acc", "cid", "sec")
+    assert str(tok) == "t-full" and asked == ["all-apis:read", "all-apis"]
+
+
+def test_account_token_wrong_secret_is_not_retried_with_another_scope(monkeypatch):
+    asked = _token_endpoint(monkeypatch, {"all-apis:read": _Resp(401, '{"error":"invalid_client"}')})
+    tok = aws_api.get_aws_account_token("acc", "cid", "sec")
+    assert str(tok) == "" and "HTTP 401" in tok.error and asked == ["all-apis:read"]
+
+
 def test_region_shape():
     assert aws_api.is_aws_region("us-east-1") and aws_api.is_aws_region("us-gov-west-1")
     assert not aws_api.is_aws_region("eastus2")
