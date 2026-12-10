@@ -48,7 +48,12 @@ Two outcomes are NOT permission findings and the driver says so: AWS rejecting t
 API** from this runtime. The latter returns NEED_INPUT `egress_enabled`: relay the hosts to allow
 (`ec2.<region>.amazonaws.com`, `sts.<region>.amazonaws.com`, `s3.<region>.amazonaws.com`,
 `route53.amazonaws.com`, `iam.amazonaws.com`), then `ready` to retry or `none` to continue with the AWS
-layer reported as not inspected.
+layer reported as not inspected. On serverless with a restricted network policy, the policy must list
+those exact names: an allowed destination `amazonaws.com` does not cover its subdomains (verified on a
+live workspace: with only `amazonaws.com` allowed, `ec2.<region>.amazonaws.com` was unreachable). When
+the doctor runs on a classic cluster inside the workspace VPC, the block can be the fault being
+diagnosed (for example an interface endpoint whose security group drops the cluster's subnet); run it
+from serverless to read the VPC from outside.
 
 ## The read-only IAM policy
 

@@ -1028,10 +1028,21 @@ def diagnose_aws_storage(target, compute_type, api=None, checker=None, workspace
         api, cred.get("role_arn", ""), bucket, t.get("prefix", ""), read_only=bool(cred.get("read_only")),
         kms_key=bmeta.get("kms_key", "") if bmeta.get("sse_algorithm", "").startswith("aws:kms") else "")
     kms = bmeta.get("kms_key", "") if str(bmeta.get("sse_algorithm", "")).startswith("aws:kms") else ""
-    rows["aws_kms"] = (check_kms_key_access(api, kms, cred.get("role_arn", ""), bool(cred.get("read_only")))
-                       if kms and cred.get("role_arn")
-                       else _na("KMS Key Access", bucket, "The bucket does not use a customer KMS key."
-                                if not kms else "Not applicable — no storage credential role to check."))
+    brow = rows.get("aws_s3_bucket")
+    brow_unread = brow is not None and (brow.metadata or {}).get(SKIP_KIND_META) == SKIP_UNVERIFIED
+    if brow is not None and (brow_unread or brow.status in (Status.FAIL, Status.ERROR)):
+        # The encryption setting comes from the bucket row: no bucket read, no claim about its key.
+        rows["aws_kms"] = (CheckResult("KMS Key Access", bucket, Status.SKIP,
+                                       "Not checked — the bucket's encryption could not be read.",
+                                       metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
+                           if brow_unread else
+                           _na("KMS Key Access", bucket, "Not applicable — the bucket was not found, so "
+                                                         "there is no encryption key to check."))
+    elif kms and cred.get("role_arn"):
+        rows["aws_kms"] = check_kms_key_access(api, kms, cred.get("role_arn", ""), bool(cred.get("read_only")))
+    else:
+        rows["aws_kms"] = _na("KMS Key Access", bucket, "The bucket does not use a customer KMS key."
+                              if not kms else "Not applicable — no storage credential role to check.")
     return _storage_report(t, rows, compute_type)
 
 

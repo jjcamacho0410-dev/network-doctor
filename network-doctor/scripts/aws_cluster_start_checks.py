@@ -287,8 +287,11 @@ def check_vpc_dns_attributes(checker):
     return CheckResult(
         "VPC DNS Settings", checker.vpc_id, Status.FAIL,
         (f"{' and '.join(label[a] for a in off)} {'is' if len(off) == 1 else 'are'} turned OFF on "
-         f"{checker.vpc_id}. Databricks requires both on; without DNS resolution the nodes cannot "
-         "resolve the control plane at all."),
+         f"{checker.vpc_id}. Databricks requires both on; "
+         + ("without DNS resolution the nodes cannot resolve the control plane at all."
+            if "enableDnsSupport" in off else
+            "without DNS hostnames the nodes get no private DNS names, which the cluster's own "
+            "node-to-node addressing relies on.")),
         duration_ms=ms, metadata=meta, recommendation="\n".join(fixes))
 
 
@@ -996,6 +999,38 @@ def _rule_egress_unverified(checks):
         follow_up=[f"Does the {end} lead to a central egress / inspection VPC that you manage?"])
 
 
+_RUNNING_STATES = ("RUNNING", "RESIZING")
+
+
+def _running_now(checks):
+    """The cluster's state as read now, when it is up ('' otherwise)."""
+    cs = _meta(_find(checks, "cluster_termination"), "cluster_state", {}) or {}
+    st = str(cs.get("state") or "").upper()
+    return st if st in _RUNNING_STATES else ""
+
+
+def _cs_correlate(completed):
+    """Correlate, then say so when the cluster is up now.
+
+    A required rule that is missing is still worth fixing, but on a RUNNING cluster it did
+    not stop the last start, and calling it "blocking" told the customer the opposite of
+    what the cluster shows.
+    """
+    diags = aws_correlate(completed, {}, rules=AWS_CLUSTER_START_RULES)
+    state = _running_now(completed)
+    if not state:
+        return diags
+    for d in diags:
+        if d.severity == Severity.INFO:
+            continue
+        if d.severity in (Severity.CRITICAL, Severity.HIGH):
+            d.severity = Severity.MEDIUM
+        d.root_cause += (f" The cluster is {state} now, so this did not stop its last start; it still "
+                         "differs from what Databricks requires and can break a later start or a "
+                         "workload that needs it.")
+    return diags
+
+
 def _rule_no_cause(checks):
     rows = [c for k, c in (checks or {}).items() if k.startswith("aws_")]
     if not rows:
@@ -1008,6 +1043,21 @@ def _rule_no_cause(checks):
               if k.startswith("aws_") and _has_status(c, Status.SKIP)
               and (getattr(c, "metadata", None) or {}).get(SKIP_KIND_META) == SKIP_UNVERIFIED]
     code = _parse(checks).get("error_code") or "the failure"
+    state = _running_now(checks)
+    if state:
+        return Diagnosis(
+            pattern_id="aws_cs_no_infra_cause",
+            title=f"The cluster is {state} now, and nothing read would stop a start",
+            severity=Severity.INFO, confidence="medium",
+            root_cause=(f"The cluster is {state} now, so its last start succeeded, and everything this run "
+                        "read about the workspace VPC allows what a booting cluster needs. If an earlier "
+                        "start failed, nothing in the current configuration explains it"
+                        + (f". Not read: {', '.join(unread)}" if unread else "") + "."),
+            evidence=[], fix_order=99, layer="",
+            prescription=["No network change is needed for the cluster to start.",
+                          "If a start fails again, run me with that cluster while it is in the failed "
+                          "state, so its termination reason is read with the configuration of that moment."]
+            + ([f"Settle the layers that were not read: {', '.join(unread)}."] if unread else []))
     return Diagnosis(
         pattern_id="aws_cs_no_infra_cause",
         title="No customer-side network cause found in what was read",
@@ -1119,7 +1169,7 @@ def diagnose_aws_cluster_start(error_text, api, network, ws_net=None, ws_net_unr
                 completed[key] = _skip_na(label, "(Databricks-managed VPC)",
                                           "Not applicable — the workspace runs in a "
                                           "Databricks-managed VPC.")
-            diags = aws_correlate(completed, {}, rules=AWS_CLUSTER_START_RULES)
+            diags = _cs_correlate(completed)
             return _report(workspace_host or "cluster start", completed, diags)
     else:
         completed["aws_ws_network"] = CheckResult(
@@ -1133,7 +1183,7 @@ def diagnose_aws_cluster_start(error_text, api, network, ws_net=None, ws_net_unr
             completed[key] = CheckResult(label, "(no VPC)", Status.SKIP,
                                          "Not checked — the workspace VPC is not known.",
                                          metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
-        diags = aws_correlate(completed, {}, rules=AWS_CLUSTER_START_RULES)
+        diags = _cs_correlate(completed)
         return _report(workspace_host or "cluster start", completed, diags)
     checker = AwsInfraChecker(api, net["vpc_id"], net.get("subnet_ids") or [],
                               net.get("security_group_ids") or [], source=net.get("source", ""))
@@ -1152,7 +1202,7 @@ def diagnose_aws_cluster_start(error_text, api, network, ws_net=None, ws_net_unr
     completed["aws_egress_firewall"] = check_egress_firewall_for_bootstrap(
         checker, completed["aws_subnet_egress"], workspace_host=workspace_host,
         endpoint_check=completed["aws_regional_endpoints"], backend_pl_ok=pl_ok)
-    diags = aws_correlate(completed, {}, rules=AWS_CLUSTER_START_RULES)
+    diags = _cs_correlate(completed)
     return _report(workspace_host or net["vpc_id"], completed, diags)
 
 

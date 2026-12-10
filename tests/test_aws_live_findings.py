@@ -128,3 +128,80 @@ def test_rejected_credential_is_asked_again_then_stops(env, monkeypatch):
         while res["status"] == "IN_PROGRESS":
             res = doctor.run_network_doctor(session_path=res["session_path"])
     assert res["status"] == "ERROR" and "not a permissions finding" in (res.get("message") or res.get("error"))
+
+
+# ---- minor findings ------------------------------------------------------------------
+
+def test_missing_bucket_makes_no_claim_about_its_kms_key():
+    import aws_storage_access_checks as asa
+    from aws_fakes import FakeAws
+    api = FakeAws().on("s3", "get_bucket_location", {"__kind__": "not_found", "code": "NoSuchBucket"})
+    rep = asa.diagnose_aws_storage({"bucket": "nope", "url": "s3://nope"}, "classic", api=api)
+    kms = rep.checks["aws_kms"]
+    assert "does not use a customer KMS key" not in kms.message and "not found" in kms.message
+
+
+def test_a_port_that_answers_in_another_protocol_is_not_a_tls_failure():
+    from aws_connectivity import aws_settle_tls
+    completed = {"tcp": _row("TCP Connectivity", "pass", "Connected in 20ms"),
+                 "tls": _row("TLS Handshake", "fail", "TLS error: [SSL: WRONG_VERSION_NUMBER] wrong version number")}
+    aws_settle_tls(completed)
+    assert completed["tls"].status == Status.SKIP and completed["tls"].metadata[SKIP_KIND_META] == SKIP_NOT_APPLICABLE
+    # A real handshake failure on a connection that came up is still reported.
+    completed = {"tcp": _row("TCP Connectivity", "pass", "ok"),
+                 "tls": _row("TLS Handshake", "fail", "certificate verify failed: self-signed certificate")}
+    aws_settle_tls(completed)
+    assert completed["tls"].status == Status.FAIL
+
+
+def test_region_comes_from_the_workspace_zones(monkeypatch):
+    import requests
+
+    class R:
+        status_code = 200
+
+        def json(self):
+            return {"default_zone": "us-east-2c", "zones": ["us-east-2a", "us-east-2c"]}
+    monkeypatch.setattr(aws_doctor, "_workspace", lambda: {"workspace_url": "dbc-1.cloud.databricks.com", "token": "t"})
+    monkeypatch.setattr(requests, "get", lambda *a, **k: R())
+    s = {"answers": {}}
+    assert aws_doctor._detected_region(s) == "us-east-2"
+    assert s["answers"]["_ws_region"] == "us-east-2"
+
+
+def _cs_state(state):
+    return {"cluster_id": "c1", "state": state, "events": []}
+
+
+def test_running_cluster_findings_are_not_called_blocking():
+    import aws_cluster_start_checks as acs
+    from aws_fakes import WS_SG, healthy_vpc, perm, sg
+    from test_aws_cluster_start import NETWORK
+    api = healthy_vpc()
+    api.on("ec2", "describe_security_groups", {"SecurityGroups": [sg(
+        egress=[perm("-1", groups=[WS_SG]), perm("tcp", 8443, 8451, cidrs=["0.0.0.0/0"])],
+        ingress=[perm("-1", groups=[WS_SG])])]})
+    rep = acs.diagnose_aws_cluster_start("", api, NETWORK, cluster_state=_cs_state("RUNNING"))
+    d = rep.diagnoses[0]
+    assert d.pattern_id == "aws_cs_sg_missing_rules" and d.severity.value == "medium"
+    assert "RUNNING now" in d.root_cause
+
+
+def test_running_cluster_without_a_cause_says_it_started():
+    import aws_cluster_start_checks as acs
+    from aws_fakes import healthy_vpc
+    from test_aws_cluster_start import NETWORK
+    rep = acs.diagnose_aws_cluster_start("", healthy_vpc(), NETWORK, cluster_state=_cs_state("RUNNING"))
+    d = [x for x in rep.diagnoses if x.pattern_id == "aws_cs_no_infra_cause"][0]
+    assert "RUNNING now" in d.title and "CLUSTER_NEVER_STARTED" not in d.root_cause
+
+
+def test_no_default_route_fix_names_the_vpcs_nat_gateway():
+    import aws_cluster_start_checks as acs
+    from aws_fakes import WS_SUBNETS, healthy_vpc, route_table
+    from test_aws_cluster_start import NETWORK
+    api = healthy_vpc()
+    api.on("ec2", "describe_route_tables", {"RouteTables": [route_table("rtb-ws", WS_SUBNETS)]})
+    rep = acs.diagnose_aws_cluster_start("NPIP_TUNNEL_SETUP_FAILURE", api, NETWORK)
+    rec = rep.checks["aws_subnet_egress"].recommendation
+    assert "--nat-gateway-id nat-1" in rec and "<nat-gateway-id>" not in rec

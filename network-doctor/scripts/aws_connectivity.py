@@ -495,6 +495,31 @@ def _rule_refused(checks):
                                    "Check the port number."], fix_order=1, layer="")
 
 
+# OpenSSL's words for "the other end answered, but not with TLS" (a plain-text protocol
+# such as MySQL, Redis or HTTP on this port). The network delivered the connection.
+_NOT_TLS = ("wrong_version_number", "wrong version number", "packet_length_too_long",
+            "packet length too long", "http_request", "record_layer_failure", "unknown protocol")
+
+
+def aws_settle_tls(completed):
+    """A TLS failure against a port that answered in another protocol is not a failure.
+
+    TCP connected, so the network delivered the connection; the service simply does not
+    speak TLS first (MySQL, PostgreSQL, Redis, plain HTTP). Reporting that as "the TLS
+    handshake fails" named a root cause that does not exist.
+    """
+    tls, tcp = completed.get("tls"), completed.get("tcp")
+    if not (_has_status(tls, Status.FAIL, Status.ERROR) and _has_status(tcp, Status.PASS)):
+        return completed
+    if not any(w in (tls.message or "").lower() for w in _NOT_TLS):
+        return completed
+    completed["tls"] = _na("TLS Handshake", getattr(tls, "target", ""),
+                           "Not applicable — the connection completes, and the service on this port answers "
+                           f"in a protocol other than TLS ({tls.message}). If your client expects TLS here, "
+                           "the TLS listener is on another port or not enabled on the service.")
+    return completed
+
+
 def _rule_tls(checks):
     tls = _find(checks, "tls")
     if not _has_status(tls, Status.FAIL, Status.ERROR):

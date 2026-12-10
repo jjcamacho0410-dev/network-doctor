@@ -187,7 +187,37 @@ def _detected_region(s):
                 return v
     except Exception:
         pass
-    return ""
+    v = _region_from_workspace(s)
+    return v if is_aws_region(v) else ""
+
+
+def _region_from_workspace(s):
+    """The workspace's region from its own availability zones (clusters/list-zones).
+
+    Serverless notebooks carry no region in their Spark conf, so without this a classic
+    storage run named by VPC id asked the customer for a region the workspace already knows.
+    Read once per session.
+    """
+    a = s["answers"]
+    if "_ws_region" in a:
+        return a["_ws_region"]
+    region = ""
+    try:
+        import requests
+        ws = _workspace()
+        base, tok = ws.get("workspace_url", ""), ws.get("token", "")
+        if base and tok:
+            base = base if base.startswith("http") else f"https://{base}"
+            r = requests.get(f"{base}/api/2.0/clusters/list-zones", headers={"Authorization": f"Bearer {tok}"},
+                             timeout=15)
+            if r.status_code == 200:
+                body = r.json() or {}
+                zone = body.get("default_zone") or (body.get("zones") or [""])[0]
+                region = _region_from_cluster({"aws_attributes": {"zone_id": zone}}) if zone else ""
+    except Exception:
+        region = ""
+    a["_ws_region"] = region
+    return region
 
 
 # ---------------------------------------------------------------------------
@@ -915,6 +945,8 @@ def _run_probes(s):
     else:
         ctx.update(host=host, port=port)
         _run_check_list(list(_PROBE_CHECKS), host, port, completed, skipped, ctx)
+    from aws_connectivity import aws_settle_tls
+    aws_settle_tls(completed)
     for c in completed.values():
         aws_reword_probe(c)
         for attr in ("message", "recommendation"):

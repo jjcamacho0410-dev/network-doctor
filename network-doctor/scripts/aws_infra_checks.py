@@ -519,6 +519,17 @@ class AwsInfraChecker:
         return self._read("vpce", lambda: self.api.collect(
             "ec2", "describe_vpc_endpoints", "VpcEndpoints", Filters=self._vpc_filter()))
 
+    def _usable_nat(self):
+        """An available public NAT gateway in this VPC, to name in a fix ('' if none or unread)."""
+        got = self.nat_gateways()
+        if not got.get("ok"):
+            return ""
+        for n in got.get("data") or []:
+            if str(n.get("State", "")).lower() == "available" and \
+                    str(n.get("ConnectivityType", "public")).lower() == "public":
+                return n.get("NatGatewayId", "")
+        return ""
+
     def nat_gateways(self):
         return self._read("nat", lambda: self.api.collect(
             "ec2", "describe_nat_gateways", "NatGateways",
@@ -905,7 +916,7 @@ class AwsInfraChecker:
                  + ("" if known else " (I could not tell which subnets Databricks uses; this "
                                      "is one of the VPC's subnets.)")),
                 duration_ms=ms, metadata=meta,
-                recommendation=_egress_fix(t, self.api.region))
+                recommendation=_egress_fix(t, self.api.region, self._usable_nat()))
         if unknown:
             sid, t = sorted(unknown.items())[0]
             meta.update({"unknown_subnet": sid, "unknown_end": t["end"]})
@@ -1414,18 +1425,20 @@ def _restrictive_endpoint_policy(doc):
     return True
 
 
-def _egress_fix(trace, region):
+def _egress_fix(trace, region, nat_id=""):
     end = trace.get("end")
     hop = (trace.get("hops") or [{}])[-1]
     table = hop.get("table", "<route table>")
+    nat = nat_id or "<nat-gateway-id>"
+    which = (f"NAT gateway {nat_id} (available, in this VPC)" if nat_id else "your NAT gateway")
     if end == "no_default_route":
-        return (f"Add a default route to {table}: 0.0.0.0/0 → your NAT gateway.\n"
+        return (f"Add a default route to {table}: 0.0.0.0/0 → {which}.\n"
                 f"aws ec2 create-route --route-table-id {table} --destination-cidr-block 0.0.0.0/0 "
-                f"--nat-gateway-id <nat-gateway-id> --region {region}")
+                f"--nat-gateway-id {nat} --region {region}")
     if end == "blackhole":
         return (f"Replace the dead default route in {table} with one to a NAT gateway that exists.\n"
                 f"aws ec2 replace-route --route-table-id {table} --destination-cidr-block 0.0.0.0/0 "
-                f"--nat-gateway-id <nat-gateway-id> --region {region}")
+                f"--nat-gateway-id {nat} --region {region}")
     if end == "internet_gateway_direct":
         return (f"Make the workspace subnets private: point 0.0.0.0/0 in {table} at a NAT gateway "
                 "that sits in a separate public subnet, whose own route table sends 0.0.0.0/0 to "
