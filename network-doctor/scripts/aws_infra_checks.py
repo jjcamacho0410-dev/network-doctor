@@ -1330,21 +1330,28 @@ class AwsInfraChecker:
             name = str(z.get("Name", "")).lower().rstrip(".")
             if not name or not (h == name or h.endswith("." + name)):
                 continue
-            present = self._zone_has_record(z.get("HostedZoneId"), h, name)
-            out.append({"id": z.get("HostedZoneId"), "name": name, "record": present})
+            present, values = self._zone_record(z.get("HostedZoneId"), h, name)
+            out.append({"id": z.get("HostedZoneId"), "name": name, "record": present, "values": values})
         return out, ""
 
     def _zone_has_record(self, zone_id, host, zone_name):
         """True / False, or None when a read failed (then no 'missing record' finding)."""
+        return self._zone_record(zone_id, host, zone_name)[0]
+
+    def _zone_record(self, zone_id, host, zone_name):
+        """(present, values): present is True / False / None (read failed); values are the
+        A / AAAA / CNAME values of the matching record (empty for an alias or none)."""
         for cand in _candidate_names(host, zone_name):
             rec = self.api.call("route53", "list_resource_record_sets", record=False,
                                 HostedZoneId=zone_id, StartRecordName=cand, MaxItems="1")
             if not rec["ok"]:
-                return None
+                return None, []
             for r in (rec["data"] or {}).get("ResourceRecordSets") or []:
                 if str(r.get("Name", "")).lower().rstrip(".").replace("\\052", "*") == cand:
-                    return True
-        return False
+                    vals = [str(v.get("Value", "")).rstrip(".")
+                            for v in r.get("ResourceRecords") or [] if v.get("Value")]
+                    return True, vals
+        return False, []
 
     def _forward_rules_for(self, host):
         h = str(host).lower().rstrip(".")
@@ -1449,7 +1456,12 @@ def cross_check_dns_vs_endpoint(dns_check, vpce_check):
         return None
     public = [i for i in ips if _addr(i) is not None and not _addr(i).is_private]
     if not public:
-        return None
+        return CheckResult(
+            "DNS → VPC Endpoint Alignment", md.get("target_host", ""), Status.PASS,
+            (f"Interface endpoint {interface[0]['id']} has private DNS on, and the name resolves to "
+             f"private address(es) {', '.join(ips[:3])} from the cluster, so traffic for it goes to the "
+             "endpoint."),
+            metadata={"private_ips": ips, "endpoint": interface[0]["id"]})
     return CheckResult(
         "DNS → VPC Endpoint Alignment", md.get("target_host", ""), Status.WARN,
         (f"Interface endpoint {interface[0]['id']} has private DNS on, yet the name resolved to "

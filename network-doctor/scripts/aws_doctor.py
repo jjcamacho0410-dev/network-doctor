@@ -142,6 +142,10 @@ def _workspace_id():
     return ""
 
 
+# Cluster states a probe can run on (clusters/get `state`).
+_CLUSTER_PROBE_STATES = ("RUNNING", "RESIZING")
+
+
 def _cluster_record(cluster_id):
     """clusters/get, raw. {} on any failure."""
     if not cluster_id or cluster_id == "none":
@@ -547,6 +551,11 @@ def _questions(s):
     classic = a.get("compute_type") == "classic"
     if p == "A" and classic and "cluster_id" not in a:
         pre = (f"I could not read a cluster id in `{a['_cluster_unparsed']}`. " if a.get("_cluster_unparsed") else "")
+        if a.get("_cluster_not_running"):
+            nid, nstate = a["_cluster_not_running"]
+            pre = (f"Cluster `{nid}` is {nstate}, so the probes cannot run on it. Start it (Compute > the "
+                   "cluster > Start) and send its id again once it is RUNNING, or send another running "
+                   "cluster's id. ")
         qs.append((["cluster_id"],
                    pre + "The probes have to run from INSIDE your workspace VPC, so they run on one of your "
                    "classic clusters. Paste a RUNNING cluster's id (like `1209-123456-abcd1234`). If none is "
@@ -558,7 +567,7 @@ def _questions(s):
                    "termination reason, or `none`."))
     needs_aws = (p == "C" or (deep and (classic or p == "B")))
     if needs_aws and not a.get("aws_scope") and not a.get("aws_declined"):
-        qs.append((["aws_scope", "aws_declined"], _scope_q(p)))
+        qs.append((["aws_scope", "aws_declined"], (a.get("_aws_scope_problem") or "") + _scope_q(p)))
     have_aws = bool(a.get("aws_scope")) and not a.get("aws_declined")
     if p == "C" and have_aws and not a.get("account_id") and not a.get("account_declined"):
         qs.append((["account_id", "account_scope", "account_declined"], _account_q(s)))
@@ -692,11 +701,14 @@ def _egress_blocked(s, path, api, reason):
     hosts = ", ".join(f"`{h}`" for h in aws_api_hosts(api.region))
     return _need(s, path, (
         f"I can't reach the AWS API from the compute I'm running on ({reason}), so I have NOT read your AWS "
-        "configuration. This is an EGRESS block, not a permissions problem, and not a finding about your "
-        f"network.\n\nAllow outbound HTTPS to {hosts} from this compute, then reply `ready` and I'll read it "
-        "live:\n- **Serverless notebook**: Account Console > Security > Network policies — add those names to "
-        "the policy's allowed destinations.\n- **Classic**: the route / security group / firewall of the "
-        "cluster's subnet must allow them (or add VPC endpoints for EC2, STS and S3).\n\nIf your policy "
+        "configuration. This is an EGRESS block, not a permissions problem.\n\nAllow outbound HTTPS to "
+        f"{hosts} from this compute, then reply `ready` and I'll read it live:\n- **Serverless notebook**: "
+        "Account Console > Security > Network policies — add those names to the policy's allowed "
+        "destinations.\n- **Classic**: the route / security group / firewall of the cluster's subnet must "
+        "allow them (or add VPC endpoints for EC2, STS and S3). If this notebook runs on a cluster INSIDE the "
+        "workspace VPC, the block may be the very problem you are diagnosing — for example an interface VPC "
+        "endpoint for STS or EC2 whose security group does not admit the cluster's subnet. Run me from a "
+        "serverless notebook to read the VPC from outside it.\n\nIf your policy "
         "forbids that egress, answer `none` and I'll report the AWS layer as not inspected."),
         ["egress_enabled"])
 
@@ -728,6 +740,43 @@ def _gate_question(s, path, gate):
     return _need(s, path, q, ["aws_gate"])
 
 
+def _reask_scope(s, path, why):
+    """A scope that could not be used is a question to ask again, not the end of the run.
+
+    Twice is enough: after a second unusable scope the run stops with the same reason.
+    """
+    a = s["answers"]
+    a["_aws_scope_fails"] = int(a.get("_aws_scope_fails") or 0) + 1
+    if a["_aws_scope_fails"] > _MAX_UNANSWERED:
+        return _error(s, path, why)
+    a.pop("aws_scope", None)
+    a.pop("_aws_scope_ok", None)
+    a["_aws_scope_problem"] = why + " "
+    s["stage"] = "intake"
+    q = _questions(s)
+    return _need(s, path, q[0][1], q[0][0]) if q else _error(s, path, why)
+
+
+def _validate_scope(s, path):
+    """Read the AWS credential by key name as soon as the scope is named.
+
+    Reading secrets needs no network, so a wrong scope or key name is caught at the question
+    that introduced it, instead of after every later question was asked.
+    """
+    a = s["answers"]
+    scope = a.get("aws_scope")
+    if not scope or a.get("aws_declined") or a.get("_aws_scope_ok") == scope:
+        return None
+    if s.get("stage") not in (None, "intake", "ready"):
+        return None
+    _api, err = _aws_api(s)
+    if err:
+        return _reask_scope(s, path, f"I could not use secret scope `{scope}`: {err}")
+    a["_aws_scope_ok"] = scope
+    a.pop("_aws_scope_problem", None)
+    return None
+
+
 def _check_access(s, path, api, vpc_id="", dns=False, firewall=False, bucket="", role_name=""):
     """None when the run may proceed; otherwise a result to return."""
     from aws_api import aws_read_gate, probe_aws_reachability
@@ -751,10 +800,10 @@ def _check_access(s, path, api, vpc_id="", dns=False, firewall=False, bucket="",
     if gate["status"] == "fail":
         return _gate_question(s, path, gate)
     if gate["status"] == "credentials":
-        return _error(s, path, (f"AWS rejected the credential in secret scope `{a.get('aws_scope')}` "
-                                f"({gate['detail'][:160]}). Check the access key id and secret (and the role "
-                                "ARN, if set). This is not a permissions finding; granting more access would "
-                                "not help."))
+        why = (f"AWS rejected the credential in secret scope `{a.get('aws_scope')}` "
+               f"({gate['detail'][:160]}). Check the access key id and secret (and the role ARN, if set). "
+               "This is not a permissions finding; granting more access would not help.")
+        return _reask_scope(s, path, why)
     if gate["status"] == "unreachable":
         return _egress_blocked(s, path, api, gate["detail"])  # None once bounded: run without AWS
     return _error(s, path, (f"AWS answered with an error while I checked the credential's access "
@@ -868,8 +917,16 @@ def _run_probes(s):
         _run_check_list(list(_PROBE_CHECKS), host, port, completed, skipped, ctx)
     for c in completed.values():
         aws_reword_probe(c)
+        for attr in ("message", "recommendation"):
+            setattr(c, attr, _aws_words(getattr(c, attr, "") or ""))
     _rows_in(s, completed)
-    s["aws_skipped"] = [[x[0], str(x[1]), x[2] if len(x) > 2 else "unverified"] for x in skipped]
+    s["aws_skipped"] = [[x[0], _aws_words(str(x[1])), x[2] if len(x) > 2 else "unverified"] for x in skipped]
+
+
+def _aws_words(text):
+    """The shared probe engine words its reasons for Azure; say the AWS object instead."""
+    return (text.replace("inside your VNet", "inside your VPC").replace("your VNet", "your VPC")
+                .replace("the VNet", "the VPC"))
 
 
 def _stage_A(s, path):
@@ -1102,8 +1159,21 @@ def drive_aws(s, path, answers=None):
     # A cluster the customer named already says which region it is in (its zone), so
     # read that once rather than asking.
     cid = a.get("cluster_id")
+    rec = _cluster_record(cid) if cid and cid != "none" else {}
     if cid and cid != "none" and "_cluster_region" not in a:
-        a["_cluster_region"] = _region_from_cluster(_cluster_record(cid))
+        a["_cluster_region"] = _region_from_cluster(rec)
+    if (s.get("path") == "A" and a.get("compute_type") == "classic" and rec
+            and s.get("stage") in (None, "intake", "ready") and rec.get("state")
+            and str(rec.get("state", "")).upper() not in _CLUSTER_PROBE_STATES):
+        # The probes run ON this cluster. A stopped one cannot answer, and probing it only
+        # produced a raw HTTP 500 and a report with nothing measured. Ask again, saying why.
+        a.pop("cluster_id")
+        a["_cluster_not_running"] = [cid, str(rec["state"]).upper()]
+    elif a.get("cluster_id"):
+        a.pop("_cluster_not_running", None)
+    stop = _validate_scope(s, path)
+    if stop is not None:
+        return stop
     if s.get("stage") == "done":
         import doctor
         if doctor._build_changed(s):

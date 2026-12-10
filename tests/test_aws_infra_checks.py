@@ -405,7 +405,10 @@ def test_dns_resolving_public_while_private_dns_endpoint_exists():
     x = aic.cross_check_dns_vs_endpoint(dns, vpce)
     assert x is not None and x.status == Status.WARN
     dns.metadata["ips"] = ["10.0.1.50"]
-    assert aic.cross_check_dns_vs_endpoint(dns, vpce) is None
+    aligned = aic.cross_check_dns_vs_endpoint(dns, vpce)
+    # Live finding: returning None here made the report say no private-DNS endpoint serves the
+    # name, while one did. The aligned case is a PASS that names the endpoint.
+    assert aligned is not None and aligned.status == Status.PASS and "vpce-sts" in aligned.message
 
 
 # ---- review findings ----------------------------------------------------------------

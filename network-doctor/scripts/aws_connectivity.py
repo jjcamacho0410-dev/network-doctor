@@ -254,7 +254,16 @@ def run_aws_serverless_checks(account, host, port, completed, bucket=""):
                                                    account["token"], host, port)
     ncc_id, out["aws_ncc_attach"] = check_ncc_attached(acct_host, account["account_id"],
                                                        account["workspace_id"], account["token"])
-    if private_target or bucket:
+    policy_blocks = (not bucket and _has_status(out["egress_policy"], Status.FAIL, Status.WARN)
+                     and not is_unverified_skip(out["egress_policy"]))
+    if not ip and policy_blocks:
+        # No address is not evidence of a private destination: a restricted policy stops
+        # serverless from resolving a name it does not allow. The policy decides first.
+        out["aws_ncc_pe"] = _na("NCC Private Endpoint Rules", host,
+                                f"`{host}` did not resolve from serverless, and the network policy does not "
+                                "allow it, which explains that on its own; nothing shows it is a private "
+                                "destination reached through an NCC private endpoint.")
+    elif private_target or bucket:
         if ncc_id:
             out["aws_ncc_pe"] = check_aws_ncc_pe_rules(acct_host, account["account_id"], ncc_id,
                                                        account["token"], host, bucket)
@@ -275,6 +284,13 @@ def run_aws_serverless_checks(account, host, port, completed, bucket=""):
                                 "private endpoint; the network policy's allow-list governs it.")
     for c in out.values():
         _awsify(c)
+    attach = out["aws_ncc_attach"]
+    if (_has_status(out["aws_ncc_pe"], Status.SKIP) and not is_unverified_skip(out["aws_ncc_pe"])
+            and _has_status(attach, Status.FAIL) and (attach.metadata or {}).get("attached") is False):
+        # "No NCC" is only a finding when a private endpoint is on the path.
+        out["aws_ncc_attach"] = _na(attach.check_name, attach.target,
+                                    "No NCC is attached to this workspace; that does not matter here, because "
+                                    "this destination is not reached through an NCC private endpoint.")
     return out
 
 
@@ -416,6 +432,55 @@ def _rule_dns(checks):
         fix_order=1, layer=AWS_LAYER_CLASSIC, needs_confirmation=False)
 
 
+_PATH_ROWS = ("aws_sg", "aws_nacl", "aws_routes", "aws_transit", "aws_vpce", "aws_subnet_egress",
+              "aws_egress_firewall")
+
+
+def _zone_override(checks):
+    """(zone, ip) when the failing connection went to an address a private hosted zone
+    associated with the VPC supplies for this name, and no path row explains the failure."""
+    if not _tcp_failed(checks):
+        return None
+    ips = ((getattr(_find(checks, "dns"), "metadata", None) or {}).get("ips")) or []
+    md = getattr(_find(checks, "aws_dns_config"), "metadata", None) or {}
+    for z in md.get("private_zones") or []:
+        vals = set(z.get("values") or [])
+        hit = [ip for ip in ips if ip in vals]
+        if z.get("record") is True and hit and all(_private(ip) for ip in hit):
+            if any(_has_status(_find(checks, k), Status.FAIL) for k in _PATH_ROWS):
+                return None
+            return z, hit[0]
+    return None
+
+
+def _rule_private_zone_override(checks):
+    got = _zone_override(checks)
+    if not got:
+        return None
+    z, ip = got
+    tcp = _find(checks, "tcp")
+    host = getattr(tcp, "target", "") or z["name"]
+    host = str(host).split(":")[0]
+    return Diagnosis(
+        pattern_id="aws_dns_private_zone_override",
+        title="A Route 53 private hosted zone answers for this name, and nothing answers at that address",
+        severity=Severity.HIGH, confidence="medium",
+        root_cause=(f"Inside the workspace VPC, `{host}` resolves to {ip} from private hosted zone "
+                    f"`{z['name']}` ({z['id']}), which is associated with the VPC, and the connection to {ip} "
+                    f"fails ({tcp.message}). The security group, network ACL and route all let it out, so "
+                    "the address itself is wrong or nothing listens there. A private zone answers for its "
+                    "whole domain inside every VPC it is associated with, so it overrides the public name."),
+        evidence=[("dns", _find(checks, "dns").message), ("aws_dns_config", _find(checks, "aws_dns_config").message),
+                  ("tcp", tcp.message)],
+        prescription=[f"If `{host}` should resolve to its public address: remove the record from private hosted "
+                      f"zone {z['id']}, or disassociate the zone from this VPC (Route 53 > Hosted zones > "
+                      f"`{z['name']}`).",
+                      f"If the private address is intended: correct the record so it points at the endpoint "
+                      f"that serves `{host}`, and check that endpoint is up and listening.",
+                      "Re-run me to confirm the path is open."],
+        fix_order=1, layer=AWS_LAYER_CLASSIC)
+
+
 def _rule_refused(checks):
     if not _tcp_failed(checks, "refused"):
         return None
@@ -447,9 +512,13 @@ def _rule_unexplained_timeout(checks, context=None):
         return None
     if (context or {}).get("compute_type") == "serverless":
         return None
+    if _zone_override(checks):
+        return None            # the private-zone rule explains where the packets went
     keys = ("aws_sg", "aws_nacl", "aws_routes", "aws_transit", "aws_subnet_egress", "aws_egress_firewall")
     rows = [_find(checks, k) for k in keys]
-    if any(_has_status(r, Status.FAIL) for r in rows):
+    # Any red row on the path explains the timeout; the VPC endpoint counts (it was missing,
+    # so an unusable endpoint got a second, contradicting "dropped beyond the VPC" verdict).
+    if any(_has_status(_find(checks, k), Status.FAIL) for k in _PATH_ROWS):
         return None
     unread = [r.check_name for r in rows if r is not None and is_unverified_skip(r)]
     unknown = [r for r in rows if _has_status(r, Status.WARN)]
@@ -573,9 +642,9 @@ def _rule_healthy(checks, context=None):
 
 def _rule_nothing_measured(checks, context=None):
     """No probe ran and nothing was read: the engine's "could not conclude" (INFO + low)."""
-    if _find(checks, "dns") is not None or _find(checks, "tcp") is not None:
-        return None
-    if any(not is_unverified_skip(c) and not _has_status(c, Status.SKIP) for c in (checks or {}).values()):
+    # A probe row that exists only as "not measured" is not a measurement: a stopped cluster
+    # left dns/tcp as skips, and the report then read "HEALTHY" with 0 of 16 checks run.
+    if any(not _has_status(c, Status.SKIP) for c in (checks or {}).values()):
         return None
     classic = (context or {}).get("compute_type") == "classic"
     return Diagnosis(
@@ -592,14 +661,14 @@ def _rule_nothing_measured(checks, context=None):
 
 AWS_CONNECTIVITY_RULES.extend([
     _rule_nothing_measured,
-    _rule_dns, _rule_sg, _rule_nacl, _rule_route, _rule_transit, _rule_egress, _rule_firewall,
+    _rule_dns, _rule_private_zone_override, _rule_sg, _rule_nacl, _rule_route, _rule_transit, _rule_egress, _rule_firewall,
     _rule_vpce, _rule_refused, _rule_tls, _rule_unexplained_timeout, _rule_serverless_policy,
     _rule_serverless_ncc, _rule_serverless_unexplained, _rule_healthy,
 ])
 
 aws_rule_precedence({
     "aws_dns_vpc_misconfigured": 110, "aws_dns_custom_servers": 112, "aws_dns_forwarding_fails": 114,
-    "aws_dns_name_unknown": 116, "aws_route_drops": 120, "aws_transit_broken": 125,
+    "aws_dns_name_unknown": 116, "aws_dns_private_zone_override": 118, "aws_route_drops": 120, "aws_transit_broken": 125,
     "aws_internet_egress_broken": 130, "aws_nacl_blocks": 140, "aws_sg_blocks": 150,
     "aws_firewall_blocks": 160, "aws_vpce_unusable": 170, "aws_target_refused": 180,
     "aws_tls_failure": 190, "aws_timeout_layers_unread": 200, "aws_timeout_beyond_vpc": 210,
