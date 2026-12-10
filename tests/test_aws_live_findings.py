@@ -205,3 +205,15 @@ def test_no_default_route_fix_names_the_vpcs_nat_gateway():
     rep = acs.diagnose_aws_cluster_start("NPIP_TUNNEL_SETUP_FAILURE", api, NETWORK)
     rec = rep.checks["aws_subnet_egress"].recommendation
     assert "--nat-gateway-id nat-1" in rec and "<nat-gateway-id>" not in rec
+
+
+def test_config_read_but_no_probe_ran_is_not_called_healthy():
+    unv = {SKIP_KIND_META: SKIP_UNVERIFIED}
+    checks = {"dns": CheckResult("DNS Resolution", "t", Status.SKIP, "Not measured: the probe did not run "
+                                 "(Failed to execute: HTTP 500).", metadata=unv),
+              "tcp": CheckResult("TCP Connectivity", "t", Status.SKIP, "Not measured", metadata=unv),
+              "aws_dns_config": _row("VPC DNS Configuration", "pass", "DNS on"),
+              "aws_subnet_egress": _row("Subnet Internet Egress", "pass", "NAT")}
+    diags = aws_correlate(checks, {"compute_type": "classic"})
+    assert [d.pattern_id for d in diags] == ["aws_probes_not_run"]
+    assert "HTTP 500" in diags[0].root_cause and "does not say the path is open" in diags[0].root_cause

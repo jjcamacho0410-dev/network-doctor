@@ -669,9 +669,9 @@ def _rule_nothing_measured(checks, context=None):
     """No probe ran and nothing was read: the engine's "could not conclude" (INFO + low)."""
     # A probe row that exists only as "not measured" is not a measurement: a stopped cluster
     # left dns/tcp as skips, and the report then read "HEALTHY" with 0 of 16 checks run.
-    if any(not _has_status(c, Status.SKIP) for c in (checks or {}).values()):
-        return None
     classic = (context or {}).get("compute_type") == "classic"
+    if any(not _has_status(c, Status.SKIP) for c in (checks or {}).values()):
+        return _probes_not_run(checks, classic)
     return Diagnosis(
         pattern_id="aws_nothing_measured", title="Nothing was measured, so nothing is concluded",
         severity=Severity.INFO, confidence="low",
@@ -681,6 +681,32 @@ def _rule_nothing_measured(checks, context=None):
         prescription=(["Start a single-node classic cluster in the workspace, send its id, and re-run — the "
                        "probes then run inside your VPC."] if classic else [])
         + ["Answer `deep` with a read-only AWS credential to have the VPC configuration read as well."],
+        fix_order=1, layer="")
+
+
+def _probes_not_run(checks, classic):
+    """Some configuration was read, but no probe measured the connection.
+
+    Seen live: a cluster that had just turned RUNNING refused the probe commands (HTTP 500);
+    two VPC rows read fine and the report said "HEALTHY" about a connection nobody tested.
+    """
+    probes = [_find(checks, k) for k in ("dns", "tcp")]
+    if any(p is not None and not _has_status(p, Status.SKIP) for p in probes):
+        return None
+    if any(_has_status(c, Status.FAIL, Status.ERROR) for c in (checks or {}).values()):
+        return None            # a red row speaks for itself
+    why = next((p.message for p in probes if p is not None and p.message), "")
+    return Diagnosis(
+        pattern_id="aws_probes_not_run", title="The connection itself was not measured",
+        severity=Severity.INFO, confidence="low",
+        root_cause=("No probe measured whether the name resolves or the port answers"
+                    + (f" ({why.split('. Running')[0].rstrip('.')})" if why else "")
+                    + ". The VPC configuration that was read does not block it, but that is not the "
+                    "same as the connection working, so this report does not say the path is open."),
+        prescription=(["If the cluster has only just started, wait a minute and re-run: its command "
+                       "endpoint takes a moment after RUNNING.",
+                       "Otherwise check the cluster is RUNNING and that you can run a cell on it, then re-run."]
+                      if classic else ["Re-run me; if the probes fail again, the dashboard shows why."]),
         fix_order=1, layer="")
 
 
