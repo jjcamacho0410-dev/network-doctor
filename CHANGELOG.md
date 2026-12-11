@@ -5,6 +5,19 @@ Quote it if you need help with a result.
 
 ## Unreleased
 
+### Changed
+
+- **The skill's description fits the Agent Skills limit.** It is now a short summary
+  of what it does and when to use it (under the 1,024-character limit of the Agent Skills
+  specification Genie Code follows); it was about 11,000 characters. The rules it held are
+  unchanged and now sit at the top of the skill's instructions, which Genie Code reads in full
+  once it picks the skill.
+
+### Fixed
+
+- **The dashboard no longer fails to render** for a run whose only unsettled layers were not
+  individual checks (for example a skipped access check); it raised an error instead.
+
 ### Added
 
 - **Databricks on AWS.** The same three diagnoses — connectivity, storage / Unity Catalog access,
@@ -15,10 +28,11 @@ Quote it if you need help with a result.
   and NCC private endpoint rules; for storage errors, the bucket policy against the compute plane
   in use, the storage credential's IAM role, and the KMS key. It needs a read-only AWS credential in
   a secret scope (the exact Describe / Get / List policy is in `reference/PATH_AWS.md`), and checks
-  that credential can read everything before it diagnoses. Azure workspaces behave exactly as
-  before. Not yet field-verified on AWS: it is covered by offline tests. One visible effect on
-  Azure: a diagnosis saved before this update is reported as produced by an older build and is
-  re-run rather than shown again, as after any update of the engine.
+  that credential can read everything before it diagnoses. Verified on a live AWS workspace with
+  a customer-managed VPC, against faults injected one at a time on all three paths, and by offline
+  tests. Azure diagnoses are unchanged (an offline snapshot of their behaviour is part of the
+  tests). One visible effect on Azure: a diagnosis saved before this update is reported as produced
+  by an older build and is re-run rather than shown again, as after any update of the engine.
 
 - **The tool checks it can read your Azure setup before it diagnoses.** On a deep run it
   confirms the service principal can read every resource the diagnosis uses. If something is
