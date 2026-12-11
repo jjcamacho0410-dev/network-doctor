@@ -192,6 +192,7 @@ them.
 |---|---|---|
 | No sparkle icon in the notebook | Genie Code isn't enabled for this workspace | Ask your workspace administrator to enable it |
 | It answers with "possible causes" instead of asking you a question | Genie Code did not load the skill | Open **Customizations** → **Skills**: `network-doctor` must be listed and on. If it is not, register the Git folder itself (step 2), not the `network-doctor/` folder inside it. Do not clone into `.assistant/skills`: Genie Code does not load a Git folder from there. Then start a new conversation |
+| `@` → **Skills** shows no skills right after you registered the folder | Genie Code has not refreshed its skill list yet | Hard-refresh the browser tab (⌘⇧R / Ctrl+Shift+R) and start a new conversation; `network-doctor` then appears |
 | It says it can't load the diagnostic scripts | The Git folder is on an old version, or the conversation predates the install | `Pull` the Git folder, then start a new conversation |
 
 ---
