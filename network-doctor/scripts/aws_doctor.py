@@ -541,11 +541,15 @@ def _account_q(s):
         pre = (f"That didn't read as an account id (`{s['answers']['_account_unparsed']}`) — it is a UUID. ")
     fallback = (" Answer `none` and I'll ask you for the VPC id instead." if s["path"] == "C"
                 else " Or answer `none`.")
-    return (pre + "To read " + purpose + " I need two things in one answer: (1) your Databricks **account id** "
+    # Only offer the "same scope" shortcut when an AWS scope was actually given: on a simple or
+    # serverless run there is none, and an account id alone would leave the account layer unreadable.
+    have_aws = bool(s["answers"].get("aws_scope")) and not s["answers"].get("aws_declined")
+    same = (" If it is the same scope as the AWS credential, give just the account id." if have_aws else "")
+    return (pre + "To read " + purpose + ", I need two things in one answer: (1) your Databricks **account id** "
             "(a UUID, in the Account Console URL), and (2) `account_scope`, the NAME of a secret scope holding "
             "`databricks-client-id` / `databricks-client-secret` of a Databricks service principal that is an "
-            "**account admin** — this is a Databricks grant, not an AWS one. If it is the same scope as the "
-            "AWS credential, give just the account id. Answer `create` as the scope for the steps." + fallback)
+            "**account admin** — this is a Databricks grant, not an AWS one." + same +
+            " Answer `create` as the scope for the steps." + fallback)
 
 
 _SECRET_REFUSAL = (
