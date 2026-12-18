@@ -426,7 +426,6 @@ Databricks API calls appear in your own audit logs.
 │       ├── aws_launch_iam_checks.py     # Path C on AWS: instance launch, cross-account role, instance profile
 │       ├── aws_storage_access_checks.py # Path B on AWS (bucket policy, IAM role, KMS)
 │       └── aws_correlation.py      # AWS rule runner
-├── tests/                          # offline tests: AWS paths + an Azure regression snapshot
 ├── .assistant_instructions.md      # optional workspace-wide Genie Code preferences
 ├── README.md                       # this file — what it is, and how to install it
 ├── CHANGELOG.md                    # the version in every report's footer
