@@ -425,12 +425,13 @@ def _limits_panel(diagnostic_reports):
     Composed by models.limitations_items — the SAME function the chat uses — so the two
     surfaces cannot say different things about the same run.
     """
-    sections, any_gap, gap_total = [], False, 0
+    sections, any_gap, gap_total, gap_items = [], False, 0, 0
     for dr in diagnostic_reports or []:
-        items, gaps = limitations_items(dr)
+        items, gaps = limitations_items(dr)      # gaps is a COUNT of gap bullets
         if not items:
             continue
         any_gap = any_gap or bool(gaps)
+        gap_items += int(gaps or 0)
         unver, _declared = split_skipped_rows(dr)
         gap_total += len(unver)
         head = ""
@@ -451,7 +452,7 @@ def _limits_panel(diagnostic_reports):
         # but a forwarded artefact is skimmed by headings, and a heading that says "some
         # layers" leaves the reader to count. State it where it is named, and match the
         # tile's wording so the two cannot be read as different facts.
-        _n = gap_total or len(gaps)
+        _n = gap_total or gap_items
         title = (f"Limits of this diagnosis &mdash; {_n} layer{'' if _n == 1 else 's'} this "
                  f"run could NOT settle")
         sub = (f"Read this before treating the report above as a clean result. The "

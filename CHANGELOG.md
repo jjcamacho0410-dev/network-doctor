@@ -5,7 +5,49 @@ Quote it if you need help with a result.
 
 ## Unreleased
 
+### Changed
+
+- **The skill's description fits the Agent Skills limit.** It is now a short summary
+  of what it does and when to use it (under the 1,024-character limit of the Agent Skills
+  specification Genie Code follows); it was about 11,000 characters. The rules it held are
+  unchanged and now sit at the top of the skill's instructions, which Genie Code reads in full
+  once it picks the skill.
+
+### Fixed
+
+- **The dashboard no longer fails to render** for a run whose only unsettled layers were not
+  individual checks (for example a skipped access check); it raised an error instead.
+- **"Cloud provider launch failure: UnauthorizedOperation …" on AWS is diagnosed as a cluster that
+  will not start.** It was routed to the connectivity diagnosis.
+
 ### Added
+
+- **A cluster that will not start on AWS: the IAM side.** The cluster-start diagnosis now first
+  settles whether EC2 launched an instance at all. A start refused at the launch call never creates
+  one, so security groups and routes cannot have caused it. It then reads the IAM objects that decide
+  the launch: the workspace's cross-account role (its trust in Databricks' AWS account with your
+  account id as external id, and its policies and permission boundary against the action list
+  Databricks documents for your VPC type, including the custom-restrictions variant scoped to one VPC
+  and security group), the cluster's instance profile (it exists, trusts EC2, and the cross-account
+  role may pass it), and, when the error carries one, AWS's encoded authorization failure, decoded
+  into the exact refused action. A missing action is reported by what it breaks: launch, fleet
+  clusters, spot, pools, or EBS autoscaling. When nothing it reads refuses the launch, it says so and
+  names what is left (an AWS Organizations SCP, a quota, a KMS key) instead of guessing. The read-only
+  policy gains `iam:GetInstanceProfile`; `sts:DecodeAuthorizationMessage` is optional.
+
+- **Databricks on AWS.** The same three diagnoses — connectivity, storage / Unity Catalog access,
+  and a cluster that will not start — now run on AWS workspaces, through the same conversation and
+  the same report. The cloud is detected from the workspace hostname. On classic compute it reads
+  the workspace VPC (security groups, network ACLs, routes, NAT and transit gateways, peering, VPC
+  endpoints, Route 53, AWS Network Firewall); on serverless, the Databricks account's network policy
+  and NCC private endpoint rules; for storage errors, the bucket policy against the compute plane
+  in use, the storage credential's IAM role, and the KMS key. It needs a read-only AWS credential in
+  a secret scope (the exact Describe / Get / List policy is in `reference/PATH_AWS.md`), and checks
+  that credential can read everything before it diagnoses. Verified on a live AWS workspace with
+  a customer-managed VPC, against faults injected one at a time on all three paths, and by offline
+  tests. Azure diagnoses are unchanged (an offline snapshot of their behaviour is part of the
+  tests). One visible effect on Azure: a diagnosis saved before this update is reported as produced
+  by an older build and is re-run rather than shown again, as after any update of the engine.
 
 - **The tool checks it can read your Azure setup before it diagnoses.** On a deep run it
   confirms the service principal can read every resource the diagnosis uses. If something is
