@@ -32,9 +32,12 @@ from models import (CheckResult, DiagnosticReport, Diagnosis, Severity, Status,
                     derive_overall_status, merge_gate_skips)
 from aws_infra_checks import (aws_unread_row, firewall_domain_verdict, nacl_for_subnet,
                               nacl_verdict, _net)
-from aws_correlation import (AWS_LAYER_CLASSIC, aws_correlate, aws_rule_precedence,
+from aws_correlation import (AWS_LAYER_CLASSIC, AWS_PATTERN_PRECEDENCE, aws_correlate,
+                             aws_rule_precedence,
                              _find, _has_status, _meta)
 from aws_api import AWS_ACCOUNT_HOST
+from aws_launch_iam_checks import (IAM_ROW_KEYS, launch_iam_unread_rows,
+                                   run_launch_iam_checks)
 
 # ---------------------------------------------------------------------------
 # The error text
@@ -87,6 +90,9 @@ _AWS_CODES = [
     (r"AWS_INVALID_KEY_PAIR", "not_network"),
     (r"INVALID_AWS_PARAMETER", "not_network"),
     (r"CLOUD_PROVIDER_LAUNCH_FAILURE", "cloud_provider"),
+    # The same failures as Databricks prints them in prose, with EC2's own error code.
+    (r"(?i:Cloud provider launch failure)", "cloud_provider"),
+    (r"(?:Client\.)?UnauthorizedOperation", "not_network"),
 ]
 
 _NOT_NETWORK_MEANING = {
@@ -104,6 +110,10 @@ _NOT_NETWORK_MEANING = {
     "AWS_INSTANCE_PROFILE_UPDATE_FAILURE": "the cluster's instance profile could not be attached",
     "AWS_INVALID_KEY_PAIR": "the configured SSH key pair is not valid",
     "INVALID_AWS_PARAMETER": "a launch parameter (instance type, AMI, subnet, zone) was rejected by AWS",
+    "Client.UnauthorizedOperation": ("EC2 refused a launch call: the cross-account IAM role Databricks "
+                                     "uses is not allowed an action it needs"),
+    "UnauthorizedOperation": ("EC2 refused a launch call: the cross-account IAM role Databricks uses "
+                              "is not allowed an action it needs"),
 }
 
 
@@ -153,8 +163,18 @@ def parse_aws_cluster_error(text):
             not _is_not_network(c) and not c.startswith("CLUSTER_") for c in codes):
         # Both kinds present: the network code is the one to chase, but keep the flag.
         error_code = next(c for c in codes if not _is_not_network(c) and not c.startswith("CLUSTER_"))
+    if _signal_of(error_code) == "cloud_provider":
+        # "Cloud provider launch failure" only wraps the AWS error; report the AWS code it carries.
+        specific = [c for c in codes if c != error_code and not c.startswith("CLUSTER_")
+                    and _signal_of(c) not in ("cloud_provider", "")]
+        if specific:
+            error_code = specific[0]
     return {"is_cluster_start": bool(codes), "error_code": error_code, "signatures": codes,
             "signals": signals, "entities": entities}
+
+
+def _signal_of(code):
+    return next((sig for pat, sig in _AWS_CODES if _re.fullmatch(pat, code or "")), "")
 
 
 def _is_not_network(code):
@@ -184,12 +204,27 @@ def get_aws_workspace_network(account_host, account_id, workspace_id, token):
     host = account_host or AWS_ACCOUNT_HOST
     out = {"ok": False, "error": "", "kind": "", "workspace": {}, "network_id": "", "network": {},
            "private_access": {}, "endpoints": {}, "region": "", "vpc_id": "", "subnet_ids": [],
-           "security_group_ids": [], "vpc_status": "", "managed_vpc": False}
+           "security_group_ids": [], "vpc_status": "", "managed_vpc": False,
+           "credentials": {}, "credentials_unread": ""}
     ws = _account_get(account_api_url(host, account_id, "workspaces", workspace_id), token)
     if not ws["ok"]:
         return dict(out, error=ws["error"], kind=ws.get("kind", "http"))
     w = ws["data"] or {}
     out.update(workspace=w, region=w.get("aws_region", ""), network_id=w.get("network_id", ""))
+    cred_id = w.get("credentials_id", "")
+    if cred_id:
+        cr = _account_get(account_api_url(host, account_id, "credentials", cred_id), token)
+        if cr["ok"]:
+            sts_role = (((cr["data"] or {}).get("aws_credentials") or {}).get("sts_role") or {})
+            out["credentials"] = {"credentials_id": cred_id,
+                                  "credentials_name": (cr["data"] or {}).get("credentials_name", ""),
+                                  "role_arn": sts_role.get("role_arn", ""),
+                                  "external_id": sts_role.get("external_id", "")}
+        else:
+            out["credentials_unread"] = ("the Databricks account API did not return the workspace's "
+                                         f"credential configuration ({str(cr.get('error', ''))[:120]})")
+    else:
+        out["credentials_unread"] = "the workspace record names no credential configuration"
     if not out["network_id"]:
         return dict(out, ok=True, managed_vpc=True)
     net = _account_get(account_api_url(host, account_id, "networks", out["network_id"]), token)
@@ -845,13 +880,37 @@ def _steps(check):
     return [x for x in rec.split("\n") if x.strip()]
 
 
+# Termination codes whose cause is an IAM object this run reads.
+_IAM_CODES = ("AWS_AUTHORIZATION_FAILURE", "AWS_INSTANCE_PROFILE_UPDATE_FAILURE", "UnauthorizedOperation",
+              "Client.UnauthorizedOperation")
+
+
+def _iam_failures(checks):
+    return [k for k in IAM_ROW_KEYS if _has_status(_find(checks, k), Status.FAIL)]
+
+
+def _launched(checks):
+    """True / False / None: did EC2 launch an instance for this start?"""
+    return _meta(_find(checks, "aws_instance_launch"), "launched", None)
+
+
 def _rule_not_network(checks):
     p = _parse(checks)
     codes = [c for c in p.get("signatures") or [] if _is_not_network(c)]
     if not codes:
         return None
+    if _iam_failures(checks) and any(codes[0].startswith(c) for c in _IAM_CODES):
+        return None                  # _rule_launch_iam names the exact object
     meaning = not_network_meaning(codes[0])
-    return _diag(
+    iam_note = ""
+    if any(codes[0].startswith(c) for c in _IAM_CODES):
+        clean = [k for k in IAM_ROW_KEYS if _has_status(_find(checks, k), Status.PASS)]
+        if "aws_xacct_perms" in clean:
+            iam_note = (" The cross-account role's own policies allow every documented action, so the "
+                        "refusal most likely comes from an AWS Organizations SCP (which must allow "
+                        "sts:AssumeRole and the EC2 launch actions) or a condition this run cannot "
+                        "decide.")
+    d = _diag(
         "aws_cs_not_network", "The cluster failed for an AWS capacity / quota / permission reason",
         Severity.HIGH,
         (f"The termination reason is {codes[0]}: {meaning or 'an AWS-side launch error'}. That is "
@@ -871,6 +930,42 @@ def _rule_not_network(checks):
             codes[0], ["Read the cluster's event log for the AWS error message; it names the "
                        "resource and the limit or permission involved."]),
         layer="")
+    d.root_cause += iam_note
+    return d
+
+
+def _rule_launch_iam(checks):
+    """The cross-account role, its trust or the instance profile refuses the launch."""
+    failed = _iam_failures(checks)
+    if not failed:
+        return None
+    rows = [_find(checks, k) for k in failed]
+    launched = _launched(checks)
+    perms = _find(checks, "aws_xacct_perms")
+    only_non_launch = (failed == ["aws_xacct_perms"]
+                       and "launch" not in (_meta(perms, "missing", {}) or {}))
+    decoded = "aws_auth_message" in failed
+    sev = Severity.CRITICAL
+    if launched is True and not decoded:
+        sev = Severity.MEDIUM
+    elif only_non_launch:
+        sev = Severity.HIGH
+    root = " ".join(getattr(r, "message", "") for r in rows)
+    if launched is False:
+        root = ("No EC2 instance was launched for this start, and " + root[0].lower() + root[1:])
+    elif launched is True and not decoded:
+        root += (" Instances did launch for this start, so this did not stop it; it can stop a later "
+                 "start, a fleet or spot cluster, or a scale-up.")
+    steps = []
+    for r in rows:
+        steps += _steps(r)
+    return _diag(
+        "aws_cs_launch_iam",
+        ("Databricks is not allowed to launch the cluster's instances (IAM)" if not only_non_launch
+         else "The cross-account IAM role is missing permissions Databricks documents"),
+        sev, root, [(k, getattr(_find(checks, k), "message", "")[:160]) for k in failed]
+        + ([("aws_instance_launch", "no instance launched")] if launched is False else []),
+        steps or ["Restore the cross-account policy from the Databricks documentation."], layer="")
 
 
 def _rule_network_object_broken(checks):
@@ -1018,6 +1113,22 @@ def _cs_correlate(completed):
     """
     diags = aws_correlate(completed, {}, rules=AWS_CLUSTER_START_RULES)
     state = _running_now(completed)
+    if _launched(completed) is False and not state:
+        # No instance existed, so nothing a booting instance meets (security groups, NACLs,
+        # routes, DNS, endpoints) stopped this start. What blocks the launch call itself stays.
+        changed = False
+        for d in diags:
+            if d.pattern_id not in _BOOT_TIME:
+                continue
+            if d.severity in (Severity.CRITICAL, Severity.HIGH):
+                d.severity = Severity.MEDIUM
+                changed = True
+            d.root_cause += (" No instance was launched for this start, so this did not stop it; it "
+                             "would stop the instances from booting once the launch succeeds.")
+        if changed:
+            diags.sort(key=lambda d: (_SEV_ORDER.get(d.severity, 9), AWS_PATTERN_PRECEDENCE.get(d.pattern_id, 500)))
+            for i, d in enumerate(x for x in diags if x.severity != Severity.INFO):
+                d.fix_order = i + 1
     if not state:
         return diags
     for d in diags:
@@ -1029,6 +1140,16 @@ def _cs_correlate(completed):
                          "differs from what Databricks requires and can break a later start or a "
                          "workload that needs it.")
     return diags
+
+
+# Findings about what a BOOTING instance meets. When no instance was launched, none of these
+# stopped the start. (A BROKEN network configuration or an exhausted / mis-laid subnet stops
+# the launch call itself, so those are not in this list.)
+_BOOT_TIME = ("aws_cs_vpc_dns_disabled", "aws_cs_sg_missing_rules", "aws_cs_nacl_blocks",
+              "aws_cs_no_internet_egress", "aws_cs_firewall_blocks_databricks",
+              "aws_cs_backend_privatelink_broken", "aws_cs_regional_endpoint_broken",
+              "aws_cs_egress_leaves_vpc")
+_SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2, Severity.LOW: 3, Severity.INFO: 4}
 
 
 def _rule_no_cause(checks):
@@ -1044,6 +1165,31 @@ def _rule_no_cause(checks):
               and (getattr(c, "metadata", None) or {}).get(SKIP_KIND_META) == SKIP_UNVERIFIED]
     code = _parse(checks).get("error_code") or "the failure"
     state = _running_now(checks)
+    launched = _launched(checks)
+    if launched is False and not state:
+        iam_ok = [getattr(_find(checks, k), "check_name", k) for k in ("aws_xacct_trust", "aws_xacct_perms",
+                                                                       "aws_instance_profile")
+                  if _has_status(_find(checks, k), Status.PASS)]
+        return Diagnosis(
+            pattern_id="aws_cs_no_instance_launched",
+            title="No instance was launched, and nothing read refuses the launch",
+            severity=Severity.HIGH, confidence="medium",
+            root_cause=(f"EC2 has no instance for this start, so {code} happened at the launch call, before "
+                        "any network traffic; the VPC's routes and security groups are not the cause"
+                        + (f". These allow the launch: {', '.join(iam_ok)}" if iam_ok else "")
+                        + (f". Not read: {', '.join(unread)}" if unread else "")
+                        + ". What remains: an AWS Organizations SCP denying sts:AssumeRole or an EC2 "
+                          "launch action, an AWS quota or capacity limit, a KMS key the role cannot use, "
+                          "or a rejected launch parameter."),
+            evidence=[("aws_instance_launch", "no instance launched")], fix_order=1, layer="",
+            prescription=["Open the cluster's event log and read the AWS error message on the failed "
+                          "start: it names the refused action, the quota, or the parameter.",
+                          "In AWS CloudTrail (Event history), filter on Event name = RunInstances (or "
+                          "CreateFleet) around the failure time: the event's errorCode and errorMessage "
+                          "say exactly why EC2 refused.",
+                          "If the account is in AWS Organizations, ask the administrator to check the SCPs "
+                          "for denies on sts:AssumeRole and ec2:RunInstances / ec2:CreateFleet."]
+            + ([f"Settle the layers that were not read: {', '.join(unread)}."] if unread else []))
     if state:
         return Diagnosis(
             pattern_id="aws_cs_no_infra_cause",
@@ -1074,12 +1220,13 @@ def _rule_no_cause(checks):
 
 
 AWS_CLUSTER_START_RULES = [
-    _rule_not_network, _rule_network_object_broken, _rule_subnet_problem, _rule_dns_disabled,
+    _rule_launch_iam, _rule_not_network, _rule_network_object_broken, _rule_subnet_problem, _rule_dns_disabled,
     _rule_sg_missing, _rule_nacl_blocks, _rule_no_egress, _rule_firewall, _rule_backend_pl,
     _rule_regional_endpoints, _rule_egress_unverified, _rule_no_cause,
 ]
 
 aws_rule_precedence({
+    "aws_cs_launch_iam": 5, "aws_cs_no_instance_launched": 8,
     "aws_cs_network_config_broken": 10, "aws_cs_subnet_exhausted": 15, "aws_cs_subnet_layout": 16,
     "aws_cs_vpc_dns_disabled": 20, "aws_cs_sg_missing_rules": 30, "aws_cs_nacl_blocks": 35,
     "aws_cs_no_internet_egress": 40, "aws_cs_firewall_blocks_databricks": 45,
@@ -1153,7 +1300,7 @@ def _report(target, completed, diagnoses):
 
 
 def diagnose_aws_cluster_start(error_text, api, network, ws_net=None, ws_net_unread_reason="",
-                               cluster_state=None, workspace_host=""):
+                               cluster_state=None, workspace_host="", databricks_account_id=""):
     """The full AWS cluster-start diagnosis. `network` = {"vpc_id", "subnet_ids",
     "security_group_ids", "source"}, discovered by the caller."""
     from aws_infra_checks import AwsInfraChecker
@@ -1162,6 +1309,16 @@ def diagnose_aws_cluster_start(error_text, api, network, ws_net=None, ws_net_unr
     term = _termination_row(cluster_state)
     if term is not None:
         completed["cluster_termination"] = term
+    wn = ws_net if (ws_net and ws_net.get("ok")) else {}
+    net0 = dict(network or {})
+    completed.update(run_launch_iam_checks(
+        api, error_text, cluster_state, wn.get("credentials") or {},
+        databricks_account_id=databricks_account_id, region=wn.get("region", ""),
+        vpc_id=net0.get("vpc_id", ""), sg_ids=net0.get("security_group_ids") or (),
+        managed_vpc=bool(wn.get("managed_vpc")),
+        credentials_unread=(wn.get("credentials_unread") or ws_net_unread_reason
+                            or "the Databricks account API was not consulted, so the workspace's "
+                               "cross-account role is not known")))
     if ws_net and ws_net.get("ok"):
         completed["aws_ws_network"] = check_workspace_network_object(ws_net)
         if ws_net.get("managed_vpc"):
@@ -1216,6 +1373,7 @@ def diagnose_aws_cluster_start_databricks_only(error_text, cluster_state=None, n
         term.metadata = dict(term.metadata or {}, explained_by="aws_cs_not_checked")
         completed["cluster_termination"] = term
     reason = not_checked_reason or "no AWS credential was provided"
+    completed.update(launch_iam_unread_rows(cluster_state, reason, error_text))
     for key, label in AWS_CLUSTER_START_ROWS:
         completed[key] = CheckResult(label, "(not read)", Status.SKIP, f"Not checked — {reason}.",
                                      metadata={SKIP_KIND_META: SKIP_UNVERIFIED})
@@ -1232,9 +1390,12 @@ def diagnose_aws_cluster_start_databricks_only(error_text, cluster_state=None, n
                                        "names the resource and the limit or permission involved."],
                          fix_order=1, layer="")
     else:
+        launched = _meta(completed.get("aws_instance_launch"), "launched", None)
+        phase = (" Databricks recorded an instance for this start, so it failed after launch (boot / "
+                 "network), not at the IAM launch call." if launched else "")
         root = ("The cluster's start failed" + (f" ({code})" if code else "")
-                + "; the AWS network that decides this was not read, so no cause is named. "
-                + f"Not read: {reason}.")
+                + "; the AWS side (the cross-account IAM role and the network) that decides this was not "
+                  "read, so no cause is named." + phase + f" Not read: {reason}.")
         diag = Diagnosis(
             pattern_id="aws_cs_not_checked",
             title="Cluster start failed — the AWS network side was not checked",
@@ -1242,6 +1403,6 @@ def diagnose_aws_cluster_start_databricks_only(error_text, cluster_state=None, n
             evidence=[("cluster_error_parse", f"error code: {code}")] if code else [],
             prescription=list(prescription or [
                 "Re-run with a read-only AWS credential in a Databricks secret scope — that run reads "
-                "the workspace VPC and names the exact object and fix."]),
+                "the cross-account IAM role and the workspace VPC and names the exact object and fix."]),
             fix_order=1, layer="")
     return _report(target or "cluster start", completed, [diag])

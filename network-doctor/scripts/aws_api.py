@@ -513,7 +513,7 @@ _GATE_FIREWALL = [
 _GATE_STORAGE = [
     ("s3", "get_bucket_policy", None, False, "the bucket policy"),
     ("s3", "get_bucket_location", None, False, "the bucket's region"),
-    ("iam", "get_role", None, False, "the storage credential's IAM role and its trust policy"),
+    ("iam", "get_role", None, False, "the IAM role being diagnosed and its trust policy"),
 ]
 
 
@@ -595,8 +595,15 @@ AWS_READ_ACTIONS = (
     "s3:GetBucketPublicAccessBlock",
     "iam:GetRole", "iam:ListRolePolicies", "iam:GetRolePolicy",
     "iam:ListAttachedRolePolicies", "iam:GetPolicy", "iam:GetPolicyVersion",
+    "iam:GetInstanceProfile",
     "kms:DescribeKey", "kms:GetKeyPolicy",
 )
+
+# Not in the default policy, because it is not a Describe / Get / List call, though it
+# changes nothing: it decodes the "Encoded authorization failure message" in a refused AWS
+# call, naming the exact action and resource. Path C asks for it only when the error
+# carries such a message.
+AWS_OPTIONAL_READ_ACTIONS = ("sts:DecodeAuthorizationMessage",)
 
 
 def aws_read_policy_document(actions=None):

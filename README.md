@@ -89,7 +89,7 @@ workspace's cloud is detected from its hostname, so there is nothing to choose.
 |---|---|
 | **A — Connectivity** | Classic: the probes on your cluster, then the workspace VPC on the path — security group, network ACL (both directions), route table, peering / transit gateway, VPC endpoints, VPC DNS / Route 53 private zones / Resolver rules, the NAT egress path and any AWS Network Firewall. Serverless: the Databricks account's network policy and NCC private endpoint rules. |
 | **B — Storage / UC** | Network first: the bucket policy evaluated against the compute plane in use (why it can work on classic and fail on serverless), the S3 endpoint policy, the serverless network policy. Then identity: the storage credential's IAM role trust policy (Unity Catalog role, external id, self-assuming), its S3 permissions, the KMS key. |
-| **C — Cluster start** | The termination code, the workspace network configuration and Databricks' own validation of it, subnets, the required security-group and network-ACL rules, the egress path, S3 / STS / Kinesis endpoints, back-end PrivateLink, and a Network Firewall's allow-list. Capacity, quota and IAM launch failures are named as not-network. |
+| **C — Cluster start** | Whether EC2 launched an instance at all (launch call vs. boot). The launch side: the decoded AWS authorization failure, the workspace's cross-account IAM role (trust, policies and permission boundary against the documented action list for the VPC type), and the cluster's instance profile (`iam:PassRole`, EC2 trust). The network side: the termination code, the workspace network configuration and Databricks' own validation of it, subnets, the required security-group and network-ACL rules, the egress path, S3 / STS / Kinesis endpoints, back-end PrivateLink, and a Network Firewall's allow-list. Capacity and quota failures are named as not-network. |
 
 Credentials, by secret-scope key name only: a **read-only AWS credential** (`aws-access-key-id`,
 `aws-secret-access-key`, optionally `aws-role-arn`) for the VPC, S3, IAM and KMS reads, and, for the
@@ -423,6 +423,7 @@ Databricks API calls appear in your own audit logs.
 │       ├── aws_infra_checks.py     # security groups, NACLs, routes, endpoints, DNS, firewall
 │       ├── aws_connectivity.py     # Path A rules + serverless account layer on AWS
 │       ├── aws_cluster_start_checks.py  # Path C on AWS
+│       ├── aws_launch_iam_checks.py     # Path C on AWS: instance launch, cross-account role, instance profile
 │       ├── aws_storage_access_checks.py # Path B on AWS (bucket policy, IAM role, KMS)
 │       └── aws_correlation.py      # AWS rule runner
 ├── tests/                          # offline tests: AWS paths + an Azure regression snapshot

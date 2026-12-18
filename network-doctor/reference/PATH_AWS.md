@@ -12,7 +12,8 @@ STOP rule applies unchanged. This file covers only what is different on AWS.
 |---|---|---|
 | **Workspace VPC** (classic compute) | security groups, network ACLs, route tables, NAT / internet / transit gateways, peering, VPC endpoints, VPC DNS settings, Route 53 private zones and Resolver rules, AWS Network Firewall | a **read-only AWS credential**: `aws-access-key-id`, `aws-secret-access-key`, and optionally `aws-role-arn` (a read-only role the key assumes) |
 | **S3 / IAM / KMS** (storage errors) | the bucket, its policy and encryption, the S3 endpoint policy, the storage credential's IAM role (trust + permissions), the KMS key policy | the same read-only AWS credential |
-| **Databricks account** (accounts.cloud.databricks.com; `.us` for GovCloud) | the workspace network configuration and Databricks' own validation of it, back-end PrivateLink registrations, private access settings, the serverless network policy, NCC private endpoint rules | a **Databricks service principal that is an account admin**: `databricks-client-id`, `databricks-client-secret` (OAuth M2M; create the OAuth secret with scope **All APIs** and access **Read-only**: every account call is a read. The driver asks for the token with `all-apis:read`, and with `all-apis` only if the secret refuses that scope). This is a Databricks grant; no AWS permission reads this layer |
+| **IAM launch side** (cluster start) | the workspace's cross-account IAM role (trust + permissions + permission boundary), the cluster's instance profile and its role, the EC2 instances tagged with the cluster id | the same read-only AWS credential (the role must be in the credential's AWS account; otherwise those rows read "Not checked") |
+| **Databricks account** (accounts.cloud.databricks.com; `.us` for GovCloud) | the workspace's credential configuration (which cross-account IAM role it uses), the workspace network configuration and Databricks' own validation of it, back-end PrivateLink registrations, private access settings, the serverless network policy, NCC private endpoint rules | a **Databricks service principal that is an account admin**: `databricks-client-id`, `databricks-client-secret` (OAuth M2M; create the OAuth secret with scope **All APIs** and access **Read-only**: every account call is a read. The driver asks for the token with `all-apis:read`, and with `all-apis` only if the secret refuses that scope). This is a Databricks grant; no AWS permission reads this layer |
 
 Pass only names: `answers={'aws_scope': '<scope>'}` for the AWS credential, and
 `answers={'account_id': '<uuid>', 'account_scope': '<scope>'}` for the account layer (`account_scope`
@@ -86,6 +87,7 @@ writes. This is what the `aws_gate` question hands over (generated from `aws_api
         "ec2:DescribeVpcs",
         "ec2:GetManagedPrefixListEntries",
         "ec2:SearchTransitGatewayRoutes",
+        "iam:GetInstanceProfile",
         "iam:GetPolicy",
         "iam:GetPolicyVersion",
         "iam:GetRole",
@@ -114,6 +116,12 @@ writes. This is what the `aws_gate` question hands over (generated from `aws_api
   ]
 }
 ```
+
+**Optional, Path C:** `sts:DecodeAuthorizationMessage`. It changes nothing, but it is not a Describe /
+Get / List call, so it is not in the policy above. When a cluster's AWS error carries an "Encoded
+authorization failure message", this one action lets the doctor decode it and name the exact refused
+action, resource and principal, and whether an explicit Deny (an SCP or a permission boundary) refused
+it. Without it, that row reads "Not decoded" and the rest of the diagnosis still runs.
 
 `AmazonVPCReadOnlyAccess` + `AmazonRoute53ReadOnlyAccess` + `AWSNetworkFirewallReadOnlyAccess` cover
 most of it but not the transit gateway, Resolver, S3, IAM or KMS reads. Do not suggest `ReadOnlyAccess`:
@@ -151,8 +159,27 @@ credential's external id; `0000` left in place is the classic failure), its S3 p
 key policy. A bucket policy that excludes one plane is why the same table works on classic and fails on
 serverless.
 
-**Path C** — the termination code (capacity / quota / IAM launch codes are named as NOT network), the
-workspace network configuration from the account API (Databricks marks it `BROKEN` with its own
+**Path C** — first, the LAUNCH side: a classic start fails either at the launch call (Databricks
+assumes the cross-account role and calls EC2 RunInstances / CreateFleet; refused → no instance ever
+exists) or after it (the instances boot and must reach the control plane). The driver settles which
+by asking EC2 for instances tagged `ClusterId=<cluster id>` (terminated ones stay listed for about an
+hour; after that the row says "Not settled" rather than "none launched") and by the instance id
+Databricks names in the termination reason. "No instance" is evidence, not proof of IAM: capacity,
+quota, KMS, a full subnet and a rejected launch parameter also stop the launch. So it reads the IAM
+objects themselves: the encoded authorization failure in the error, decoded (exact action and
+resource; explicit vs implicit deny); the cross-account role from the workspace's credential
+configuration: its trust (Databricks' AWS account `414351767826` — GovCloud `044793339203` /
+`170661010020` — with `sts:ExternalId` = the Databricks account id) and its policies plus permission
+boundary against the documented action list for the VPC type
+(docs.databricks.com/aws/en/admin/workspace/create-uc-workspace), evaluated with the context
+Databricks really sends (`Vendor=Databricks` tags, the workspace VPC and security groups, the AMI
+owner `601306020600`), so the custom-restrictions variant scoped to another VPC or region is caught; a
+missing action is reported by what it breaks (launch, fleet, spot — only for a spot cluster — pools,
+EBS autoscaling); and the cluster's instance profile (exists, holds a role, the role trusts
+`ec2.amazonaws.com`, the cross-account role may `iam:PassRole` it). When no instance launched,
+boot-time network findings (security groups, ACLs, routes, DNS, endpoints) are kept but demoted: they
+did not stop this start. Then the network side: the termination code (capacity / quota codes are
+named as NOT network), the workspace network configuration from the account API (Databricks marks it `BROKEN` with its own
 messages), VPC DNS settings, the subnets (two or more, distinct zones, /17–/26, free addresses), the
 required security-group rules (all TCP/UDP to and from itself; outbound 443, 8443–8445, 3306, 8446–8451;
 6666 with PrivateLink), network ACLs, the default egress path, the S3 / STS / Kinesis endpoints,
@@ -165,12 +192,21 @@ AWS object named as the cause.
 
 Exactly as SKILL.md rule 3: confirmation questions first, then `result["chat_prescription"]` verbatim,
 then `displayHTML(nd_render_dashboard(result["session_path"]))`, then `result["dashboard_pointer"]`.
+On Path C, never restate "no instance was launched" as "so it is IAM", or "an instance launched" as
+"so it is the network": the report already says which phase failed and what that rules in and out,
+and names a cause only where an object it read says so.
 Lead every call cell with the `# Safe: ...` comment the driver prints for AWS (it names AWS
 Describe/Get/List calls instead of Azure ARM GETs).
 
 ## Known limits (say them when they matter; do not guess past them)
 
-- Permission boundaries and organization SCPs are not evaluated; the IAM rows say so.
+- Organization SCPs are not evaluated (they live in the management account); the IAM rows say so. On
+  Path C, when the cross-account role allows everything documented but the launch was refused or no
+  instance launched, the report names an SCP denying `sts:AssumeRole` or an EC2 launch action as what
+  remains, and points at the CloudTrail `RunInstances` / `CreateFleet` event, which carries the exact
+  refusal. Permission boundaries ARE evaluated for the cross-account role; on Path B they are not.
+- Databricks validates the cross-account role only when the credential configuration is created; an
+  edit to the role afterwards is not re-validated by Databricks, which is why this is read live.
 - The peer side of a peering connection or a transit gateway in another account is not read; those rows
   are WARN, naming what was not verified.
 - AWS Network Firewall: only stateful domain-list rule groups are evaluated; Suricata and 5-tuple rules

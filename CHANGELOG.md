@@ -17,8 +17,23 @@ Quote it if you need help with a result.
 
 - **The dashboard no longer fails to render** for a run whose only unsettled layers were not
   individual checks (for example a skipped access check); it raised an error instead.
+- **"Cloud provider launch failure: UnauthorizedOperation …" on AWS is diagnosed as a cluster that
+  will not start.** It was routed to the connectivity diagnosis.
 
 ### Added
+
+- **A cluster that will not start on AWS: the IAM side.** The cluster-start diagnosis now first
+  settles whether EC2 launched an instance at all. A start refused at the launch call never creates
+  one, so security groups and routes cannot have caused it. It then reads the IAM objects that decide
+  the launch: the workspace's cross-account role (its trust in Databricks' AWS account with your
+  account id as external id, and its policies and permission boundary against the action list
+  Databricks documents for your VPC type, including the custom-restrictions variant scoped to one VPC
+  and security group), the cluster's instance profile (it exists, trusts EC2, and the cross-account
+  role may pass it), and, when the error carries one, AWS's encoded authorization failure, decoded
+  into the exact refused action. A missing action is reported by what it breaks: launch, fleet
+  clusters, spot, pools, or EBS autoscaling. When nothing it reads refuses the launch, it says so and
+  names what is left (an AWS Organizations SCP, a quota, a KMS key) instead of guessing. The read-only
+  policy gains `iam:GetInstanceProfile`; `sts:DecodeAuthorizationMessage` is optional.
 
 - **Databricks on AWS.** The same three diagnoses — connectivity, storage / Unity Catalog access,
   and a cluster that will not start — now run on AWS workspaces, through the same conversation and

@@ -164,6 +164,16 @@ def _cluster_record(cluster_id):
         return {}
 
 
+def _with_launch_facts(state, rec):
+    """The cluster state plus what the launch-side checks need from clusters/get."""
+    if not isinstance(state, dict) or not state.get("cluster_id") or not rec:
+        return state
+    return dict(state, aws_attributes=rec.get("aws_attributes") or {},
+                driver_instance_id=(rec.get("driver") or {}).get("instance_id", ""),
+                terminated_time=rec.get("terminated_time"),
+                last_start_ms=rec.get("last_restarted_time") or rec.get("start_time"))
+
+
 def _region_from_cluster(rec):
     zone = str(((rec or {}).get("aws_attributes") or {}).get("zone_id") or "")
     from aws_api import is_aws_region
@@ -488,7 +498,8 @@ _DEPTH_Q = {
 def _scope_q(path):
     why = {"A": "the workspace VPC on the path to the destination",
            "B": "the bucket, its policy, the IAM role and the KMS key",
-           "C": "the workspace VPC (subnets, security groups, ACLs, routes, endpoints)"}[path]
+           "C": ("the cross-account IAM role Databricks launches instances with, the cluster's instance "
+                 "profile, and the workspace VPC (subnets, security groups, ACLs, routes, endpoints)")}[path]
     tail = ("" if path != "C" else " If you answer `none`, I report what Databricks itself recorded "
             "about the failed start, without naming an AWS cause.")
     return ("To read " + why + " I need a **read-only** AWS credential stored in Databricks Secrets. "
@@ -534,7 +545,8 @@ def _account_q(s):
                      "this destination"),
                "B": ("the serverless network policy attached to this workspace — a restricted policy decides "
                      "which S3 buckets serverless may reach"),
-               "C": ("the workspace's network configuration — which VPC, subnets and security groups the "
+               "C": ("the workspace's credential and network configurations — which cross-account IAM role "
+                     "Databricks launches instances with, which VPC, subnets and security groups the "
                      "workspace uses, and Databricks' own validation of them")}[s["path"]]
     pre = ""
     if s["answers"].get("_account_unparsed"):
@@ -1125,6 +1137,7 @@ def _stage_C(s, path):
     cid = a.get("cluster_id") if a.get("cluster_id") not in (None, "", "none") else ""
     state = doctor._cluster_state(cid) if cid else None
     rec = _cluster_record(cid) if cid else {}
+    state = _with_launch_facts(state, rec)
     if rec and not a.get("_cluster_region"):
         a["_cluster_region"] = _region_from_cluster(rec)
     ws = _workspace()
@@ -1166,14 +1179,17 @@ def _stage_C(s, path):
                 if q:
                     return _need(s, path, q[0][1], q[0][0])
             net = {}
-    if net.get("vpc_id"):
-        stop = _check_access(s, path, api, vpc_id=net["vpc_id"], firewall=True)
+    role_arn = (((ws_net or {}).get("credentials") or {}).get("role_arn", "")) if (ws_net or {}).get("ok") else ""
+    if net.get("vpc_id") or role_arn:
+        stop = _check_access(s, path, api, vpc_id=net.get("vpc_id", ""), firewall=bool(net.get("vpc_id")),
+                             role_name=role_arn.split("/")[-1] if role_arn else "")
         if stop is not None:
             return stop
     from aws_api import drain_aws_denials
     drain_aws_denials()
     report = diagnose_aws_cluster_start(s["problem"], api, net, ws_net=ws_net, ws_net_unread_reason=ws_err,
-                                        cluster_state=state, workspace_host=host)
+                                        cluster_state=state, workspace_host=host,
+                                        databricks_account_id=a.get("account_id") or "")
     stop = _denials_stop(s, path)
     if stop is not None:
         return stop
